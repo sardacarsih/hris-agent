@@ -1,6 +1,7 @@
 use super::*;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::task::JoinHandle;
@@ -267,6 +268,37 @@ impl Queue {
             .await?
             .rows_affected())
         })
+    }
+    /// FAILED events per punch ID, newest first, with names when `userinfo` is readable.
+    pub async fn failures(&self) -> Result<Vec<super::Failure>> {
+        let rows: Vec<(String, String, i64, NaiveDateTime)> = sqlx::query_as(
+            "SELECT coalesce(userid,old_userid)::text,coalesce(max(error_code),''),count(*),
+                max(coalesce(checktime,old_checktime))::timestamp
+             FROM hris_agent.attendance_outbox WHERE status='FAILED'
+             GROUP BY 1 ORDER BY 4 DESC,1 LIMIT 20",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let ids: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+        // Names need a column grant on the vendor table; without it the list still shows.
+        let names: HashMap<String, String> = sqlx::query_as(
+            "SELECT userid::text,coalesce(name,'') FROM userinfo WHERE userid::text = ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await
+        .map(|v: Vec<(String, String)>| v.into_iter().collect())
+        .unwrap_or_default();
+        Ok(rows
+            .into_iter()
+            .map(|(id, reason, events, last)| super::Failure {
+                name: names.get(&id).cloned().unwrap_or_default(),
+                id,
+                reason,
+                events,
+                last,
+            })
+            .collect())
     }
     pub async fn stats(&self) -> Result<Counts> {
         let r=sqlx::query("SELECT count(CASE WHEN status='PENDING' THEN 1 END),
