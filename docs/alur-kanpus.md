@@ -16,7 +16,7 @@ Kanpus memakai dua pekerjaan yang menulis ke tujuan yang sama:
 | Cakupan | ID dan tanggal pada event | Seluruh bulan kalender (tanggal 1 sampai akhir bulan) |
 | Oracle `HRD_FINGER` | Insert jika belum ada | Insert jika belum ada |
 | MySQL `hrd_absensi` | Hanya baris rekap yang berubah | Ganti rekap KANPUS bulan itu untuk semua hari selain Minggu |
-| ID bermasalah | Event menjadi `FAILED`, tampil di **Perlu ditinjau**; event lain tetap diproses | Tap dilewati dan disebut di layar; karyawan lain tetap diproses |
+| ID bermasalah | Event menjadi `FAILED`, tampil di **Perlu ditinjau**; event lain tetap diproses | Tap dilewati dan tampil di **Dilewati bulanan**; karyawan lain tetap diproses |
 
 Di server Kanpus, kedua pekerjaan berjalan dalam satu Windows service `HRISAgent`. Layar **Sinkronisasi Kanpus** di `hristrigger.exe` hanya menampilkan status dari service tersebut.
 
@@ -127,7 +127,7 @@ flowchart TD
 Contoh pesan sukses di layar:
 
 ```text
-Bulanan · 0 masuk Oracle · 4023 rekap dikirim · 202 tap dilewati: 13 ID bukan karyawan KANPUS (1000001, 1000002, …), 1 ID ganda di HRD (1000009)
+Bulanan · 0 masuk Oracle · 4023 rekap dikirim · 202 tap dari 14 ID dilewati
 ```
 
 ## Aturan ID absen
@@ -161,6 +161,7 @@ Selama service berjalan, `hristrigger.exe` menampilkan **Sinkronisasi Kanpus**. 
 | **Selesai hari ini** | Event `DONE` |
 | **Bulanan berikutnya** | Jadwal run berikutnya, lalu hasil run terakhir (`Bulanan · …`) atau alasan gagalnya (`Bulanan gagal: …`, warna kuning) |
 | **Perlu ditinjau** | Maksimal 20 ID dengan event `FAILED`: ID absen, nama di Woowtime, alasan, jumlah event, dan tap terakhir |
+| **Dilewati bulanan** | ID yang tapnya dilewati run bulanan terakhir: ID absen, nama di Woowtime, alasan, jumlah tap, dan tap terakhir. Daftar ini kosong setelah service restart sampai run bulanan berikutnya; jumlahnya tetap tercatat di `state/sync.log` sebagai `lewati_id_tidak_valid` |
 | **Terakhir diproses** | 50 karyawan terakhir yang masuk MySQL |
 
 Alasan di **Perlu ditinjau**: `INVALID_OWNER` tampil sebagai "Bukan karyawan HRD", `DUPLICATE_OWNER` sebagai "ID ganda di HRD", `CORRECTION_REVIEW` sebagai "Koreksi/hapus tap", dan `INVALID_ROW` sebagai "Data tap tidak valid".

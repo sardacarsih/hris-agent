@@ -104,6 +104,39 @@ fn outcome(o: &str) -> (&'static str, Color32) {
         _ => ("Lainnya", GRAY),
     }
 }
+/// ID, Woowtime name, reason, count and last punch, shared by the review panels.
+fn failure_grid(
+    ui: &mut egui::Ui,
+    id: &str,
+    list: &[crate::realtime::Failure],
+    count: &str,
+    tone: Color32,
+) {
+    Grid::new(id)
+        .striped(true)
+        .num_columns(5)
+        .min_col_width(90.)
+        .show(ui, |ui| {
+            for h in [
+                "ID absen",
+                "Nama di Woowtime",
+                "Alasan",
+                count,
+                "Tap terakhir",
+            ] {
+                ui.label(label(h, 12., TEAL).strong());
+            }
+            ui.end_row();
+            for f in list {
+                ui.label(&f.id);
+                ui.label(if f.name.is_empty() { "—" } else { &f.name });
+                ui.colored_label(tone, reason(&f.reason));
+                ui.label(f.events.to_string());
+                ui.label(f.last.format("%d-%m %H:%M").to_string());
+                ui.end_row();
+            }
+        });
+}
 fn reason(code: &str) -> &'static str {
     match code {
         "INVALID_OWNER" => "Bukan karyawan HRD",
@@ -946,20 +979,17 @@ impl App {
                         ui.label(label("Perlu ditinjau", 15., RED).strong());
                         ui.label(label("Event ini tidak masuk Oracle. ID bukan karyawan atau ganda dibetulkan HR di HRD_KARYAWAN; koreksi tap menahan rekap bulanan sampai ditinjau DBA.", 12., GRAY));
                         ui.separator();
-                        Grid::new("failed-grid").striped(true).num_columns(5).min_col_width(90.).show(ui, |ui| {
-                            for h in ["ID absen", "Nama di Woowtime", "Alasan", "Event", "Tap terakhir"] {
-                                ui.label(label(h, 12., TEAL).strong());
-                            }
-                            ui.end_row();
-                            for f in list {
-                                ui.label(&f.id);
-                                ui.label(if f.name.is_empty() { "—" } else { &f.name });
-                                ui.colored_label(RED, reason(&f.reason));
-                                ui.label(f.events.to_string());
-                                ui.label(f.last.format("%d-%m %H:%M").to_string());
-                                ui.end_row();
-                            }
-                        });
+                        failure_grid(ui, "failed-grid", list, "Event", RED);
+                    });
+                }
+                if let Some(list) = snap.as_ref().map(|s| &s.monthly_skipped).filter(|l| !l.is_empty()) {
+                    ui.add_space(8.);
+                    panel().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(label("Dilewati bulanan", 15., AMBER).strong());
+                        ui.label(label("Tap ini tidak diimpor job bulanan. HR membetulkan HRD_KARYAWAN; job bulanan berikutnya mengambilnya otomatis.", 12., GRAY));
+                        ui.separator();
+                        failure_grid(ui, "skipped-grid", list, "Tap", AMBER);
                     });
                 }
                 ui.add_space(8.);

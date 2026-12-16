@@ -153,6 +153,9 @@ pub struct Snapshot {
     pub recent: Vec<Activity>,
     #[serde(default)]
     pub failed: Vec<Failure>,
+    /// IDs the last monthly run of this service session skipped, with Woowtime names.
+    #[serde(default)]
+    pub monthly_skipped: Vec<Failure>,
 }
 pub const STATUS_FILE: &str = "status.json";
 impl Snapshot {
@@ -176,6 +179,7 @@ impl Snapshot {
             monthly_warning: monthly.and_then(|m| m.warning.clone()),
             recent: daily.recent.iter().cloned().collect(),
             failed: daily.failed.clone(),
+            monthly_skipped: monthly.map(|m| m.failed.clone()).unwrap_or_default(),
         }
     }
     /// Replaces the file atomically so the UI never reads half a write.
@@ -337,10 +341,20 @@ fn monthly(cfg: &Config, opts: &Settings, stop: &Receiver<()>, panel: &Shared) -
             }
             panel.lock().unwrap().message = format!("Sinkronisasi {}", plan.period());
             match engine::execute(cfg.clone(), &plan, Job::Start, &|_| {}) {
-                Ok(out) => {
+                Ok(mut out) => {
                     store.scheduled(&key, now.date_naive(), true)?;
+                    if let Some(q) = &queue {
+                        let ids: Vec<_> = out.skipped.iter().map(|f| f.id.as_str()).collect();
+                        // Names are cosmetic: a timeout must not fail a month that already published.
+                        let names =
+                            db::timed(async { Ok(q.names(&ids).await) }).unwrap_or_default();
+                        for f in &mut out.skipped {
+                            f.name = names.get(&f.id).cloned().unwrap_or_default();
+                        }
+                    }
                     let mut p = panel.lock().unwrap();
                     p.message = out.message;
+                    p.failed = out.skipped;
                     p.warning = None;
                 }
                 Err(e) => panel.lock().unwrap().warning = Some(format!("Bulanan gagal: {e:#}")),

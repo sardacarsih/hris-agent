@@ -291,15 +291,7 @@ impl Queue {
         .fetch_all(&self.pool)
         .await?;
         let ids: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
-        // Names need a column grant on the vendor table; without it the list still shows.
-        let names: HashMap<String, String> = sqlx::query_as(
-            "SELECT userid::text,coalesce(name,'') FROM userinfo WHERE userid::text = ANY($1)",
-        )
-        .bind(&ids)
-        .fetch_all(&self.pool)
-        .await
-        .map(|v: Vec<(String, String)>| v.into_iter().collect())
-        .unwrap_or_default();
+        let names = self.names(&ids).await;
         Ok(rows
             .into_iter()
             .map(|(id, reason, events, last)| super::Failure {
@@ -310,6 +302,18 @@ impl Queue {
                 last,
             })
             .collect())
+    }
+    /// Woowtime `userinfo` names by ID. Names need a column grant on the vendor table;
+    /// without it the map is empty and lists still show.
+    pub async fn names(&self, ids: &[&str]) -> HashMap<String, String> {
+        sqlx::query_as(
+            "SELECT userid::text,coalesce(name,'') FROM userinfo WHERE userid::text = ANY($1)",
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await
+        .map(|v: Vec<(String, String)>| v.into_iter().collect())
+        .unwrap_or_default()
     }
     pub async fn stats(&self) -> Result<Counts> {
         let r=sqlx::query("SELECT count(CASE WHEN status='PENDING' THEN 1 END),
