@@ -198,6 +198,18 @@ fn postgres_outbox() -> Result<()> {
         Utc::now().with_timezone(&wib()).date_naive(),
     );
     assert!(!q.month_clear(&month)?);
+    // IDs the monthly import skips by itself do not hold the month; corrections do.
+    let code = |c: &str| {
+        execute(&format!(
+            "UPDATE hris_agent.attendance_outbox SET error_code='{c}' WHERE status='FAILED'"
+        ))
+    };
+    code(db::DUPLICATE_OWNER)?;
+    assert!(q.month_clear(&month)?);
+    code(db::INVALID_OWNER)?;
+    assert!(q.month_clear(&month)?);
+    code("CORRECTION_REVIEW")?;
+    assert!(!q.month_clear(&month)?);
     assert_eq!(q.reconcile()?, 0);
     let old: i64 = db::timed(async {
         Ok(sqlx::query_scalar("SELECT COUNT(*) FROM hris_agent.attendance_outbox WHERE old_userid IS NOT NULL AND status='FAILED'").fetch_one(&admin).await?)
@@ -314,8 +326,19 @@ impl worker::Office for SyntheticOffice {
     fn healthy(&self) -> bool {
         true
     }
-    fn invalid(&self, _: &Plan, ids: &[String]) -> Result<std::collections::HashSet<String>> {
-        Ok(ids.iter().filter(|id| *id == "12000").cloned().collect())
+    fn invalid(
+        &self,
+        _: &Plan,
+        ids: &[String],
+    ) -> Result<std::collections::BTreeMap<String, &'static str>> {
+        Ok(ids
+            .iter()
+            .filter_map(|id| match id.as_str() {
+                "12000" => Some((id.clone(), db::INVALID_OWNER)),
+                "12002" => Some((id.clone(), db::DUPLICATE_OWNER)),
+                _ => None,
+            })
+            .collect())
     }
     fn insert(&self, _: &Plan, rows: &[Punch]) -> Result<()> {
         IMPORTED.fetch_add(rows.len(), std::sync::atomic::Ordering::Relaxed);
@@ -390,7 +413,7 @@ fn integration(base: &Config, agent: &str, url: &str, admin: &sqlx::PgPool) -> R
     }
     assert_eq!(IMPORTED.load(std::sync::atomic::Ordering::Relaxed), 1000);
     db::timed(async {
-        sqlx::query("INSERT INTO checkinout SELECT i,'2024-02-29 07:00:00+07','A' FROM (VALUES(12000),(12001),(10001))v(i)").execute(admin).await?;
+        sqlx::query("INSERT INTO checkinout SELECT i,'2024-02-29 07:00:00+07','A' FROM (VALUES(12000),(12001),(12002),(10001))v(i)").execute(admin).await?;
         Ok(())
     })?;
     // Simulate a post-Oracle crash for one new row and post-MySQL/pre-ACK
@@ -399,7 +422,7 @@ fn integration(base: &Config, agent: &str, url: &str, admin: &sqlx::PgPool) -> R
     let ids: Vec<_> = interrupted
         .events
         .iter()
-        .filter(|e| e.punch.id != "12000")
+        .filter(|e| !["12000", "12002"].contains(&e.punch.id.as_str()))
         .map(|e| e.id)
         .collect();
     let route = crate::state::route(&cfg, &Plan::today(Mode::Daily, ""))?;
@@ -414,10 +437,16 @@ fn integration(base: &Config, agent: &str, url: &str, admin: &sqlx::PgPool) -> R
     assert!(w.drain_one()?);
     assert_eq!(count(&mut read)?, 1001);
     assert_eq!(IMPORTED.load(std::sync::atomic::Ordering::Relaxed), 1000);
-    assert_eq!(db::timed(w.queue.stats())?.failed, 3);
+    // 12000 is not an employee and 12002 is held by two rows: both FAILED, the rest published.
+    assert_eq!(db::timed(w.queue.stats())?.failed, 4);
     // The fixture has no userinfo table, so names stay empty but the list still loads.
     let failures = db::timed(w.queue.failures())?;
-    assert_eq!(failures.iter().map(|f| f.events).sum::<i64>(), 3);
+    assert_eq!(failures.iter().map(|f| f.events).sum::<i64>(), 4);
+    assert!(
+        failures
+            .iter()
+            .any(|f| f.id == "12002" && f.reason == db::DUPLICATE_OWNER)
+    );
     assert!(
         failures
             .iter()

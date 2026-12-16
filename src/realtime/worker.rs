@@ -4,14 +4,15 @@ use crate::{
     state::{self, Store, Writer},
 };
 use queue::{Event, Lease, Queue};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 // The Oracle transaction boundary is explicit so recovery tests can interrupt
 // the delivery between Oracle COMMIT and the independent MySQL transaction.
 pub(super) trait Office: Sized {
     fn connect(cfg: &Config) -> Result<Self>;
     fn healthy(&self) -> bool;
-    fn invalid(&self, plan: &Plan, keys: &[String]) -> Result<HashSet<String>>;
+    /// IDs to hold back as FAILED, with the outbox error code.
+    fn invalid(&self, plan: &Plan, keys: &[String]) -> Result<BTreeMap<String, &'static str>>;
     fn insert(&self, plan: &Plan, rows: &[Punch]) -> Result<()>;
     fn report(&self, plan: &Plan, keys: &[String]) -> Result<Vec<Summary>>;
     fn commit_office(&self) -> Result<()>;
@@ -24,10 +25,10 @@ impl Office for db::Oracle {
     fn healthy(&self) -> bool {
         self.ping().is_ok()
     }
-    fn invalid(&self, plan: &Plan, keys: &[String]) -> Result<HashSet<String>> {
-        let mut bad = HashSet::new();
-        invalid_ids(self, plan, keys, &mut bad)?;
-        Ok(bad)
+    fn invalid(&self, plan: &Plan, keys: &[String]) -> Result<BTreeMap<String, &'static str>> {
+        // Same rule as the monthly import: an Oracle driver error is returned for retry,
+        // never misclassified as an invalid employee.
+        db::invalid_owners(self, plan, keys)
     }
     fn insert(&self, plan: &Plan, rows: &[Punch]) -> Result<()> {
         db::insert(self, plan, rows, &|_| {})?;
@@ -63,31 +64,6 @@ fn ids(events: &[Event]) -> Vec<i64> {
     events.iter().map(|e| e.id).collect()
 }
 
-// A failed ownership check is isolated to the specific IDs. A driver failure
-// must be retried as a whole, never misclassified as an invalid employee.
-fn invalid_ids(
-    conn: &db::Oracle,
-    plan: &Plan,
-    keys: &[String],
-    bad: &mut HashSet<String>,
-) -> Result<()> {
-    if keys.is_empty() {
-        return Ok(());
-    }
-    match db::verify_ids(conn, plan, keys) {
-        Ok(_) => Ok(()),
-        Err(e) if e.is::<oracle::Error>() => Err(e),
-        Err(_) if keys.len() == 1 => {
-            bad.insert(keys[0].clone());
-            Ok(())
-        }
-        Err(_) => {
-            let (left, right) = keys.split_at(keys.len() / 2);
-            invalid_ids(conn, plan, left, bad)?;
-            invalid_ids(conn, plan, right, bad)
-        }
-    }
-}
 impl<T: Office> Worker<'_, T> {
     pub fn drain_one(&mut self) -> Result<bool> {
         let _writer = Writer::acquire()?;
@@ -191,24 +167,21 @@ impl<T: Office> Worker<'_, T> {
         keys.sort_unstable();
         keys.dedup();
         let bad = conn.invalid(plan, &keys)?;
-        if !bad.is_empty() {
-            let invalid: Vec<_> = events
-                .iter()
-                .filter(|e| bad.contains(&e.punch.id))
-                .map(|e| e.id)
-                .collect();
-            q.finish(token, &invalid, "FAILED", "INVALID_OWNER", 0)?;
+        for code in [db::INVALID_OWNER, db::DUPLICATE_OWNER] {
+            let held = |e: &&Event| bad.get(&e.punch.id) == Some(&code);
+            let failed: Vec<_> = events.iter().filter(held).map(|e| e.id).collect();
+            if failed.is_empty() {
+                continue;
+            }
+            q.finish(token, &failed, "FAILED", code, 0)?;
             self.status.lock().unwrap().feed(
                 Utc::now(),
-                "INVALID_OWNER",
-                events
-                    .iter()
-                    .filter(|e| bad.contains(&e.punch.id))
-                    .map(|e| e.punch.id.as_str()),
+                code,
+                events.iter().filter(held).map(|e| e.punch.id.as_str()),
             );
-            events.retain(|e| !bad.contains(&e.punch.id));
-            keys.retain(|id| !bad.contains(id));
         }
+        events.retain(|e| !bad.contains_key(&e.punch.id));
+        keys.retain(|id| !bad.contains_key(id));
         if events.is_empty() {
             return Ok(());
         }

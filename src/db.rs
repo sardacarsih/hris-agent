@@ -4,7 +4,7 @@ use chrono::{Datelike, NaiveDateTime, Timelike, Weekday};
 use oracle::{Connection, sql_type::ToSql};
 use sqlx::{Connection as _, MySqlConnection};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
@@ -192,10 +192,20 @@ fn verify_owners(conn: &Oracle, plan: &Plan, ids: &[String], full: bool) -> Resu
     );
     Ok(count)
 }
-/// Source IDs the monthly import must skip: an attendance ID has to belong to exactly
-/// one HRD_KARYAWAN row, of this unit. Unknown cards (PJT, CS, visitors), IDs of another
-/// unit and IDs shared by several rows are returned instead of failing the whole month.
-pub fn invalid_owners(conn: &Oracle, plan: &Plan, ids: &[String]) -> Result<HashSet<String>> {
+/// Outbox code for an attendance ID held by several HRD_KARYAWAN rows of the unit.
+pub const DUPLICATE_OWNER: &str = "DUPLICATE_OWNER";
+/// Outbox code for an ID that is unknown, of another unit, or shared across units.
+pub const INVALID_OWNER: &str = "INVALID_OWNER";
+
+/// Source IDs Kanpus must hold back, with their outbox code: an attendance ID has to
+/// belong to exactly one HRD_KARYAWAN row, of this unit. Unknown cards (PJT, CS, visitors),
+/// IDs of another unit and IDs shared by several rows are returned so the rest of the
+/// batch or month is still processed.
+pub fn invalid_owners(
+    conn: &Oracle,
+    plan: &Plan,
+    ids: &[String],
+) -> Result<BTreeMap<String, &'static str>> {
     let (key, other) = if plan.mode.office() || plan.site == "FBNPAHLAWAN" {
         ("ABSENID", "NOABSEN")
     } else {
@@ -232,13 +242,25 @@ pub fn invalid_owners(conn: &Oracle, plan: &Plan, ids: &[String]) -> Result<Hash
     }
     Ok(invalid_from(&owners, ids, &plan.site))
 }
-fn invalid_from(owners: &[(String, String)], ids: &[String], site: &str) -> HashSet<String> {
+fn invalid_from(
+    owners: &[(String, String)],
+    ids: &[String],
+    site: &str,
+) -> BTreeMap<String, &'static str> {
     ids.iter()
-        .filter(|id| {
-            let mut units = owners.iter().filter(|(o, _)| o == *id).map(|(_, u)| u);
-            !(units.next().is_some_and(|u| u == site) && units.next().is_none())
+        .filter_map(|id| {
+            let units: Vec<_> = owners
+                .iter()
+                .filter(|(o, _)| o == id)
+                .map(|(_, u)| u)
+                .collect();
+            let code = match units[..] {
+                [unit] if unit == site => return None,
+                [_, _, ..] if units.iter().all(|u| *u == site) => DUPLICATE_OWNER,
+                _ => INVALID_OWNER,
+            };
+            Some((id.clone(), code))
         })
-        .cloned()
         .collect()
 }
 fn check_owner(
@@ -547,7 +569,16 @@ mod tests {
         ];
         let ids = ["1", "2", "3", "4", "5"].map(String::from);
         let bad = invalid_from(&owners, &ids, "KANPUS");
-        assert_eq!(bad, ["2", "3", "4", "5"].map(String::from).into());
+        let code = |id: &str, c: &'static str| (id.to_owned(), c);
+        assert_eq!(
+            bad,
+            BTreeMap::from([
+                code("2", INVALID_OWNER),
+                code("3", INVALID_OWNER),
+                code("4", DUPLICATE_OWNER),
+                code("5", INVALID_OWNER),
+            ])
+        );
     }
     #[test]
     fn reject_shared_ids_in_either_order() {

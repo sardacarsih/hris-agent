@@ -243,9 +243,20 @@ impl Queue {
     pub fn month_clear(&self, plan: &Plan) -> Result<bool> {
         self.verify()?;
         db::timed(async {
-            Ok(sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM hris_agent.attendance_outbox
-                WHERE status<>'DONE' AND (event_day BETWEEN $1 AND $2 OR old_checktime::date BETWEEN $1 AND $2))")
-                .bind(plan.start).bind(plan.end).fetch_one(&self.pool).await?)
+            // The monthly import skips IDs that are not unique to the unit by itself, so their
+            // FAILED events do not hold the month back; corrections and bad rows still do.
+            Ok(sqlx::query_scalar(
+                "SELECT NOT EXISTS(SELECT 1 FROM hris_agent.attendance_outbox
+                WHERE status<>'DONE'
+                  AND NOT (status='FAILED' AND coalesce(error_code,'') IN ($3,$4))
+                  AND (event_day BETWEEN $1 AND $2 OR old_checktime::date BETWEEN $1 AND $2))",
+            )
+            .bind(plan.start)
+            .bind(plan.end)
+            .bind(db::INVALID_OWNER)
+            .bind(db::DUPLICATE_OWNER)
+            .fetch_one(&self.pool)
+            .await?)
         })
     }
     pub fn reconcile(&self) -> Result<u64> {
