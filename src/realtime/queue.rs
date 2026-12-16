@@ -33,6 +33,8 @@ pub(super) struct Event {
     pub punch: Punch,
     pub retries: i32,
     pub created: DateTime<Utc>,
+    /// When the event became claimable: insert, retry backoff or a manual requeue.
+    pub ready: DateTime<Utc>,
     pub correction: bool,
 }
 pub(super) struct Claim {
@@ -140,6 +142,7 @@ impl Queue {
                     retries: r.try_get(4)?,
                     created: r.try_get(5)?,
                     correction: r.try_get(6)?,
+                    ready: r.try_get(7)?,
                 });
             }
             tx.commit().await?;
