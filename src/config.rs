@@ -45,6 +45,24 @@ impl Config {
     pub fn live(&self) -> bool {
         self.get("HRIS_LIVE", "") == "YES"
     }
+    /// Only the Kanpus sync is configured; the UI then shows the service status screen.
+    pub fn kanpus_only(&self) -> bool {
+        [
+            "HRIS_MDB",
+            "HRIS_UPLOAD_URL",
+            "HRIS_INBOX",
+            "HRIS_API_URL",
+            "HRIS_LEGACY_URL",
+        ]
+        .iter()
+        .all(|k| self.get(k, "").trim().is_empty())
+    }
+    /// Both monthly connections are set; otherwise the service runs only the daily sync.
+    pub fn monthly_configured(&self) -> bool {
+        ["HRIS_POSTGRES_MONTHLY", "HRIS_MYSQL_MONTHLY"]
+            .iter()
+            .all(|k| !self.get(k, "").trim().is_empty())
+    }
     pub fn replace(&self) -> bool {
         self.get("HRIS_REPLACE_MONTH", "") == "YES"
     }

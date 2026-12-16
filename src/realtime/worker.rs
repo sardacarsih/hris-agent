@@ -4,7 +4,7 @@ use crate::{
     state::{self, Store, Writer},
 };
 use queue::{Event, Lease, Queue};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 // The Oracle transaction boundary is explicit so recovery tests can interrupt
 // the delivery between Oracle COMMIT and the independent MySQL transaction.
@@ -198,6 +198,14 @@ impl<T: Office> Worker<'_, T> {
                 .map(|e| e.id)
                 .collect();
             q.finish(token, &invalid, "FAILED", "INVALID_OWNER", 0)?;
+            self.status.lock().unwrap().feed(
+                Utc::now(),
+                "INVALID_OWNER",
+                events
+                    .iter()
+                    .filter(|e| bad.contains(&e.punch.id))
+                    .map(|e| e.punch.id.as_str()),
+            );
             events.retain(|e| !bad.contains(&e.punch.id));
             keys.retain(|id| !bad.contains(id));
         }
@@ -272,6 +280,8 @@ impl<T: Office> Worker<'_, T> {
         }
         *phase = "ACK";
         lease.check()?;
+        let owner: HashMap<i64, String> =
+            events.iter().map(|e| (e.id, e.punch.id.clone())).collect();
         for (list, outcome) in [
             (&written, "PUBLISHED"),
             (&unchanged, "UNCHANGED"),
@@ -285,6 +295,19 @@ impl<T: Office> Worker<'_, T> {
         let mut status = self.status.lock().unwrap();
         status.warning = None;
         status.mysql = Some(true);
+        for (list, outcome) in [
+            (&written, "PUBLISHED"),
+            (&unchanged, "UNCHANGED"),
+            (&duplicates, "DUPLICATE"),
+            (&excluded, "EXCLUDED"),
+        ] {
+            status.feed(
+                committed,
+                outcome,
+                list.iter()
+                    .filter_map(|id| owner.get(id).map(String::as_str)),
+            );
+        }
         if !written.is_empty() {
             status.commit = Some(committed);
             for (id, at, created) in samples {

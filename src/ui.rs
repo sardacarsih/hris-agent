@@ -2,17 +2,20 @@ use crate::{
     config::Config,
     engine::{self, Job, Output},
     model::*,
-    realtime::Monitor,
+    realtime::{Monitor, Snapshot, next_monthly, wib},
     scheduler::{Period, Scheduler},
+    service,
     state::{Status, Store},
 };
-use chrono::Local;
+use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, *};
 use std::{
     collections::{HashMap, VecDeque},
+    io::{Read, Seek, SeekFrom},
     sync::mpsc::{Receiver, channel},
-    time::Duration,
+    time::{Duration, Instant},
 };
+use windows_service::service::ServiceState;
 
 const INK: Color32 = Color32::from_rgb(20, 42, 60);
 const NAV: Color32 = Color32::from_rgb(18, 40, 57);
@@ -22,7 +25,87 @@ const BG: Color32 = Color32::from_rgb(241, 246, 249);
 const RULE: Color32 = Color32::from_rgb(213, 224, 230);
 const RED: Color32 = Color32::from_rgb(169, 53, 37);
 const WHITE: Color32 = Color32::WHITE;
+const AMBER: Color32 = Color32::from_rgb(176, 112, 0);
+/// The service writes status every second; older than this means it is not responding.
+const STALE_SECS: i64 = 5;
 
+/// Service status read once per second for the Kanpus-only screen.
+#[derive(Default)]
+struct Sync {
+    state: Option<ServiceState>,
+    snap: Option<Snapshot>,
+    log: Vec<String>,
+    checked: Option<Instant>,
+}
+/// Headline for the service: colour and sentence.
+fn service_line(
+    state: Option<ServiceState>,
+    snap: Option<&Snapshot>,
+    now: DateTime<Utc>,
+) -> (Color32, String) {
+    let fresh = snap.filter(|s| (now - s.updated).num_seconds() <= STALE_SECS);
+    match state {
+        None => (GRAY, "Service belum dipasang".into()),
+        Some(ServiceState::Running) => match fresh {
+            Some(s) if s.warning.is_some() => (
+                AMBER,
+                format!(
+                    "Berjalan dengan gangguan · {}",
+                    s.warning.as_deref().unwrap_or_default()
+                ),
+            ),
+            Some(s) => (
+                TEAL,
+                format!(
+                    "Berjalan sejak {}",
+                    s.since.with_timezone(&wib()).format("%d-%m %H:%M")
+                ),
+            ),
+            None => (RED, "Service berjalan tetapi tidak merespons".into()),
+        },
+        Some(ServiceState::StartPending) => (AMBER, "Service sedang dimulai".into()),
+        Some(ServiceState::StopPending) => {
+            (AMBER, "Service sedang berhenti, menyelesaikan batch".into())
+        }
+        Some(_) => (RED, "Service berhenti".into()),
+    }
+}
+/// Last service and error lines of sync.log, without the per-batch metrics.
+fn log_tail(path: &std::path::Path) -> Vec<String> {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return vec![];
+    };
+    let len = f.metadata().map_or(0, |m| m.len());
+    let _ = f.seek(SeekFrom::Start(len.saturating_sub(32 * 1024)));
+    let mut text = String::new();
+    let _ = f.read_to_string(&mut text);
+    text.lines()
+        .filter(|l| !l.contains("metrics="))
+        .rev()
+        .take(6)
+        .map(condense)
+        .collect()
+}
+/// `2026-12-16T21:10:17…+07:00 Daily KANPUS … Poll service: berjalan berhasil=0 …` to `21:10:17  service: berjalan`.
+fn condense(line: &str) -> String {
+    let time = line.get(11..19).unwrap_or_default();
+    let text = line.split_once(" Poll ").map_or(line, |(_, t)| t);
+    let text = text.split(" berhasil=").next().unwrap_or(text);
+    format!("{time}  {}", text.chars().take(140).collect::<String>())
+}
+fn outcome(o: &str) -> (&'static str, Color32) {
+    match o {
+        "PUBLISHED" => ("Terkirim", TEAL),
+        "UNCHANGED" => ("Tidak berubah", GRAY),
+        "DUPLICATE" => ("Duplikat", GRAY),
+        "EXCLUDED" => ("Di luar rekap", GRAY),
+        "INVALID_OWNER" => ("Bukan karyawan", RED),
+        _ => ("Lainnya", GRAY),
+    }
+}
+fn wib_time(t: DateTime<Utc>) -> String {
+    t.with_timezone(&wib()).format("%H:%M:%S").to_string()
+}
 enum Message {
     Progress(String),
     End(Result<Output, String>),
@@ -54,6 +137,8 @@ pub struct App {
     confirm: Option<(Plan, Job, bool)>,
     snapshot: Option<Config>,
     live: bool,
+    simple: bool,
+    sync: Sync,
 }
 fn panel() -> Frame {
     Frame::new()
@@ -106,9 +191,13 @@ impl App {
             confirm: None,
             snapshot: cfg.as_ref().ok().cloned(),
             live: cfg.as_ref().is_ok_and(Config::live),
+            simple: cfg.as_ref().is_ok_and(Config::kanpus_only),
+            sync: Sync::default(),
         };
         if let Err(e) = cfg {
             app.note(e.to_string(), true)
+        } else if app.simple {
+            app.note("Status dibaca dari service HRISAgent.".into(), false)
         } else {
             app.note("Siap. Pemantauan belum dimulai.".into(), false)
         }
@@ -591,6 +680,279 @@ impl App {
             }
         });
     }
+    fn poll_service(&mut self, ctx: &Context) {
+        ctx.request_repaint_after(Duration::from_secs(1));
+        if self
+            .sync
+            .checked
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        let first = self.sync.checked.is_none();
+        self.sync.checked = Some(Instant::now());
+        self.sync.state = service::state();
+        if let Some(cfg) = &self.snapshot {
+            let dir = cfg.state_dir();
+            self.sync.snap = Snapshot::read(&dir);
+            self.sync.log = log_tail(&dir.join("sync.log"));
+        }
+        if first || Local::now().timestamp() % 5 == 0 {
+            self.refresh();
+        }
+    }
+    fn sync_screen(&mut self, ctx: &Context) {
+        self.poll_service(ctx);
+        let now = Utc::now();
+        let running = self.sync.state == Some(ServiceState::Running);
+        let stopped = matches!(self.sync.state, None | Some(ServiceState::Stopped));
+        let snap = self
+            .sync
+            .snap
+            .clone()
+            .filter(|s| running && (now - s.updated).num_seconds() <= STALE_SECS);
+        let (tone, headline) = service_line(self.sync.state, self.sync.snap.as_ref(), now);
+        let trigger = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|c| c.settings().is_ok_and(|o| o.trigger));
+        CentralPanel::default()
+            .frame(Frame::new().fill(BG).inner_margin(22))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(label("HRIS Trigger", 24., INK).strong());
+                    ui.label(label("·  Sinkronisasi Kanpus", 18., GRAY));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(label(concat!("v", env!("CARGO_PKG_VERSION")), 12., GRAY));
+                        let (s, c) = if self.live { ("LIVE", RED) } else { ("HANYA BACA", TEAL) };
+                        ui.label(label(s, 13., c).strong())
+                            .on_hover_text("Atur HRIS_LIVE di .env lalu restart service");
+                    });
+                });
+                ui.label(label("Woowtime  /  Oracle HRD  /  MySQL hrisdb  ·  Windows service", 13., GRAY));
+                ui.add_space(10.);
+                panel().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(18., 18.), Sense::hover());
+                        ui.painter().circle_filled(r.center(), 8., tone);
+                        ui.label(label(&headline, 18., INK).strong());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if self.sync.state.is_some() {
+                                let (text, start) = if stopped {
+                                    ("Mulai service", true)
+                                } else {
+                                    ("Hentikan service", false)
+                                };
+                                let enabled = (stopped && self.live) || running;
+                                if ui.add_enabled_ui(enabled, |ui| button(ui, text, start)).inner {
+                                    match service::control(start) {
+                                        Ok(()) => self.note(format!("{text} diminta"), false),
+                                        Err(e) => self.note(
+                                            format!("{text} gagal: {e:#}. Jalankan aplikasi sebagai administrator."),
+                                            true,
+                                        ),
+                                    }
+                                    self.sync.checked = None;
+                                }
+                            }
+                            ui.add_enabled_ui(self.task.is_none() && self.confirm.is_none(), |ui| {
+                                ui.menu_button("Lainnya", |ui| {
+                                    if ui.button("Tes sumber Woowtime").clicked() {
+                                        self.request(Job::Test, false);
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Periksa tujuan").clicked() {
+                                        self.request(Job::Check, false);
+                                        ui.close_menu();
+                                    }
+                                });
+                            });
+                        });
+                    });
+                    if self.sync.state.is_none() {
+                        ui.label(label(
+                            "Pasang service sebagai Administrator, lihat README bagian Windows service.",
+                            13.,
+                            GRAY,
+                        ));
+                    }
+                    if let Some(t) = &self.task {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(&t.stage);
+                        });
+                    }
+                });
+                ui.add_space(8.);
+                let health = |v: Option<bool>| match v {
+                    Some(true) => (TEAL, "Terhubung"),
+                    Some(false) => (RED, "Gagal"),
+                    None => (GRAY, "Belum diuji"),
+                };
+                let cards = snap.as_ref().map_or_else(
+                    || {
+                        [
+                            ("Woowtime", (GRAY, "—"), String::new()),
+                            ("Oracle HRD", (GRAY, "—"), String::new()),
+                            ("MySQL hrisdb", (GRAY, "—"), String::new()),
+                        ]
+                    },
+                    |s| {
+                        [
+                            (
+                                "Woowtime",
+                                match (trigger, s.listener) {
+                                    (false, _) => (TEAL, "Mode polling"),
+                                    (true, true) => (TEAL, "LISTEN aktif"),
+                                    (true, false) => (RED, "LISTEN terputus"),
+                                },
+                                s.counts.last.map_or("Belum ada event".into(), |t| format!("Event terakhir {}", wib_time(t))),
+                            ),
+                            (
+                                "Oracle HRD",
+                                health(s.oracle),
+                                s.commit.map_or("Belum ada commit".into(), |t| format!("Commit terakhir {}", wib_time(t))),
+                            ),
+                            (
+                                "MySQL hrisdb",
+                                health(s.mysql),
+                                match (s.p50, s.p95) {
+                                    (Some(a), Some(b)) => format!("Finger ke MySQL p50 {a} ms · p95 {b} ms"),
+                                    _ => "Belum ada kiriman".into(),
+                                },
+                            ),
+                        ]
+                    },
+                );
+                ui.columns(3, |cols| {
+                    for (ui, (title, (c, state), detail)) in cols.iter_mut().zip(cards) {
+                        panel().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(label(title, 13., GRAY).strong());
+                            ui.horizontal(|ui| {
+                                let (r, _) = ui.allocate_exact_size(vec2(10., 10.), Sense::hover());
+                                ui.painter().circle_filled(r.center(), 5., c);
+                                ui.label(label(state, 16., INK).strong());
+                            });
+                            ui.label(label(detail, 12., GRAY));
+                        });
+                    }
+                });
+                ui.add_space(8.);
+                panel().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let n = snap.as_ref().map(|s| (&s.counts, s.age));
+                    let queued = n.map(|(c, _)| c.pending + c.retry + c.processing);
+                    let num = |v: Option<i64>| v.map_or("—".to_string(), |v| v.to_string());
+                    ui.columns(4, |cols| {
+                        let stat = |ui: &mut Ui, title: &str, value: String, c: Color32, sub: String| {
+                            ui.label(label(title, 12., GRAY));
+                            ui.label(label(value, 24., c).strong());
+                            ui.label(label(sub, 12., GRAY));
+                        };
+                        let age = n.map_or(0, |(_, a)| a);
+                        stat(
+                            &mut cols[0],
+                            "Antrean",
+                            num(queued),
+                            if age > 5 { RED } else { INK },
+                            format!("Tertua {age} dtk"),
+                        );
+                        let failed = n.map(|(c, _)| c.failed);
+                        stat(
+                            &mut cols[1],
+                            "Gagal",
+                            num(failed),
+                            if failed.unwrap_or(0) > 0 { RED } else { INK },
+                            "Perlu ditinjau di outbox".into(),
+                        );
+                        stat(&mut cols[2], "Selesai hari ini", num(n.map(|(c, _)| c.done)), INK, "Event Woowtime".into());
+                        let enabled = self.snapshot.as_ref().is_some_and(Config::monthly_configured);
+                        let next = self
+                            .snapshot
+                            .as_ref()
+                            .filter(|_| enabled)
+                            .and_then(|c| c.settings().ok())
+                            .map(|o| next_monthly(now.with_timezone(&wib()), &o));
+                        stat(
+                            &mut cols[3],
+                            "Bulanan berikutnya",
+                            next.map_or(
+                                if enabled { "—" } else { "Tidak aktif" }.into(),
+                                |t| t.format("%H:%M").to_string(),
+                            ),
+                            if enabled { INK } else { GRAY },
+                            next.map_or(
+                                if enabled { String::new() } else { "Isi koneksi *_MONTHLY di .env".into() },
+                                |t| format!("{} WIB", t.format("%d-%m-%Y")),
+                            ),
+                        );
+                    });
+                    if let Some(s) = &snap {
+                        if let Some(w) = &s.monthly_warning {
+                            ui.colored_label(AMBER, format!("Bulanan · {w}"));
+                        } else if !s.monthly_message.is_empty() {
+                            ui.label(label(format!("Bulanan · {}", s.monthly_message), 12., GRAY));
+                        }
+                    }
+                });
+                if let Some(p) = self.status.pending.first().cloned() {
+                    ui.add_space(8.);
+                    panel().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(RED, format!("Kiriman tertunda · {} · {} – {}", p.mode.label(), p.start, p.end));
+                            let ok = self.live && stopped && self.task.is_none();
+                            if ui.add_enabled(ok, Button::new("Pulihkan")).clicked() {
+                                self.confirm = Some((p.clone(), Job::Retry, false));
+                            }
+                            if ui.add_enabled(ok, Button::new("Sudah diterima")).clicked() {
+                                self.confirm = Some((p.clone(), Job::Acknowledge, false));
+                            }
+                            if !stopped {
+                                ui.label(label("Hentikan service dulu untuk memulihkan.", 12., GRAY));
+                            }
+                        });
+                    });
+                }
+                ui.add_space(8.);
+                panel().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(label("Terakhir diproses", 15., INK).strong());
+                    ui.separator();
+                    let rows = snap.as_ref().map_or(&[][..], |s| &s.recent[..]);
+                    let height = (ui.available_height() - 150.).max(120.);
+                    if rows.is_empty() {
+                        ui.label(label("Belum ada absensi yang diproses sejak service dimulai.", 13., GRAY));
+                    }
+                    ScrollArea::vertical().id_salt("recent").max_height(height).show(ui, |ui| {
+                        Grid::new("recent-grid").striped(true).num_columns(4).min_col_width(90.).show(ui, |ui| {
+                            for h in ["Jam (WIB)", "ID absen", "Tap", "Hasil"] {
+                                ui.label(label(h, 12., TEAL).strong());
+                            }
+                            ui.end_row();
+                            for a in rows {
+                                let (text, c) = outcome(&a.outcome);
+                                ui.label(wib_time(a.at));
+                                ui.label(&a.id);
+                                ui.label(a.taps.to_string());
+                                ui.colored_label(c, text);
+                                ui.end_row();
+                            }
+                        });
+                    });
+                });
+                ui.add_space(8.);
+                ui.label(label("Catatan", 13., INK).strong());
+                for (text, bad) in self.log.iter().take(3) {
+                    ui.label(label(text, 12., if *bad { RED } else { GRAY }));
+                }
+                for line in &self.sync.log {
+                    ui.label(label(line, 12., if line.contains("berhenti karena") { RED } else { GRAY }));
+                }
+            });
+    }
     fn table(&mut self, ui: &mut Ui) {
         let height = (ui.available_height() - 35.).max(100.);
         panel().show(ui, |ui| {
@@ -730,6 +1092,16 @@ impl eframe::App for App {
                 true,
             );
         }
+        if self.simple {
+            self.sync_screen(ctx);
+        } else {
+            self.classic(ctx);
+        }
+        self.dialog(ctx);
+    }
+}
+impl App {
+    fn classic(&mut self, ctx: &Context) {
         self.sidebar(ctx);
         TopBottomPanel::bottom("activity")
             .exact_height(124.)
@@ -767,6 +1139,8 @@ impl eframe::App for App {
                 ui.add_space(8.);
                 self.table(ui)
             });
+    }
+    fn dialog(&mut self, ctx: &Context) {
         if let Some((plan, job, watch)) = self.confirm.clone() {
             egui::Modal::new(Id::new("confirm")).show(ctx,|ui|{
                 ui.set_width(390.);
@@ -829,5 +1203,51 @@ mod tests {
         assert_eq!(app.plan().unwrap().period(), "202506");
         app.mode = Mode::Estate;
         assert_eq!(app.plan().unwrap(), estate);
+    }
+    #[test]
+    fn service_headline_reflects_scm_and_status_freshness() {
+        let now = Utc::now();
+        let snap = Snapshot {
+            updated: now,
+            since: now,
+            ..Default::default()
+        };
+        let stale = Snapshot {
+            updated: now - chrono::Duration::seconds(STALE_SECS + 1),
+            ..snap.clone()
+        };
+        let warn = Snapshot {
+            warning: Some("Gangguan ORACLE_INSERT".into()),
+            ..snap.clone()
+        };
+        assert_eq!(service_line(None, None, now).1, "Service belum dipasang");
+        assert_eq!(
+            service_line(Some(ServiceState::Running), Some(&snap), now).0,
+            TEAL
+        );
+        assert_eq!(
+            service_line(Some(ServiceState::Running), Some(&stale), now).0,
+            RED
+        );
+        assert_eq!(service_line(Some(ServiceState::Running), None, now).0, RED);
+        assert_eq!(
+            service_line(Some(ServiceState::Running), Some(&warn), now).0,
+            AMBER
+        );
+        assert_eq!(
+            service_line(Some(ServiceState::Stopped), Some(&snap), now).1,
+            "Service berhenti"
+        );
+    }
+    #[test]
+    fn log_lines_are_condensed() {
+        let line = "2026-12-16T21:10:17.681761900+07:00 Daily KANPUS 2026-12-16..2026-12-16 Poll service: dihentikan berhasil=0 gagal_atau_belum_terkonfirmasi=0";
+        assert_eq!(condense(line), "21:10:17  service: dihentikan");
+    }
+    #[test]
+    fn kanpus_only_needs_other_routes_empty() {
+        assert!(Config::fixture(&[]).kanpus_only());
+        assert!(!Config::fixture(&[("HRIS_MDB", r"D:\att.mdb")]).kanpus_only());
+        assert!(!Config::fixture(&[("HRIS_INBOX", r"D:\inbox")]).kanpus_only());
     }
 }
