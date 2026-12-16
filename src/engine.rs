@@ -548,6 +548,7 @@ impl Sync<'_> {
             metrics::stage("oracle_ids");
             let conn = db::oracle(cfg)?;
             let mut inserted = 0;
+            let mut skipped = String::new();
             let importing = matches!(work.stage, Stage::Prepared(_));
             if let Some(ids) = work.affected.as_deref() {
                 ensure!(
@@ -558,8 +559,33 @@ impl Sync<'_> {
                     ensure!(ids == db::affected(raw), "ID pemulihan berbeda dari sumber");
                 }
                 db::verify_ids(&conn, p, ids)?;
-            } else if let Stage::Prepared(rows) = &work.stage {
-                db::verify_unit(&conn, p, rows)?;
+            } else if let Stage::Prepared(rows) = &mut work.stage {
+                if p.mode == Mode::Monthly {
+                    // The monthly read covers every card on the Kanpus machines. Like the daily
+                    // queue, skip IDs that are not unique to this unit instead of failing the
+                    // month, and check only IDs that have punches (not all of HRD_KARYAWAN).
+                    let mut bad: Vec<_> = db::invalid_owners(&conn, p, &db::affected(rows))?
+                        .into_iter()
+                        .collect();
+                    if !bad.is_empty() {
+                        bad.sort_unstable();
+                        let before = rows.len();
+                        rows.retain(|r| !bad.contains(&r.id));
+                        let n = before - rows.len();
+                        self.log("lewati_id_tidak_valid", 0, n as u64)?;
+                        skipped = format!(
+                            " · {n} tap dilewati ({} ID tidak valid: {})",
+                            bad.len(),
+                            bad.join(", ")
+                        );
+                    }
+                    let ids = db::affected(rows);
+                    if !ids.is_empty() {
+                        db::verify_ids(&conn, p, &ids)?;
+                    }
+                } else {
+                    db::verify_unit(&conn, p, rows)?;
+                }
             } else {
                 db::verify_unit(&conn, p, &[])?;
             }
@@ -605,7 +631,10 @@ impl Sync<'_> {
                 }
             }
             let mut out = Output::report(summary);
-            out.message = format!("{inserted} masuk Oracle · {} rekap dikirim", out.rows.len());
+            out.message = format!(
+                "{inserted} masuk Oracle · {} rekap dikirim{skipped}",
+                out.rows.len()
+            );
             out
         };
         self.completed = self.attempted;

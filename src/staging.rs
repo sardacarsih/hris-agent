@@ -192,6 +192,12 @@ fn oracle_reports() -> Result<()> {
         )?;
         let month = Plan::month(Mode::Monthly, "", friday);
         verify_unit(&conn, &month, &rows)?;
+        // Unknown cards and IDs of another unit are skipped by the monthly import.
+        let ids = ["1", "2", "8000003"].map(String::from);
+        assert_eq!(
+            invalid_owners(&conn, &month, &ids)?,
+            HashSet::from(["2".to_owned(), "8000003".to_owned()])
+        );
         assert_eq!(insert(&conn, &month, &rows, &|_| {})?, 3);
         assert_eq!(insert(&conn, &month, &rows, &|_| {})?, 0);
         conn.execute("INSERT INTO HRD_FINGER(IDKARYAWAN,ABSENSI,NO_IZIN) VALUES ('1',DATE '2024-02-05','P1')",&[])?;
