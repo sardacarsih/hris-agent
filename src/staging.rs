@@ -192,11 +192,11 @@ fn oracle_reports() -> Result<()> {
         )?;
         let month = Plan::month(Mode::Monthly, "", friday);
         verify_unit(&conn, &month, &rows)?;
-        // Unknown cards are skipped; an ID of another unit is still known, so verify_unit rejects it.
+        // Unknown cards and IDs of another unit are skipped by the monthly import.
         let ids = ["1", "2", "8000003"].map(String::from);
         assert_eq!(
-            unregistered(&conn, &month, &ids)?,
-            HashSet::from(["8000003".to_owned()])
+            invalid_owners(&conn, &month, &ids)?,
+            HashSet::from(["2".to_owned(), "8000003".to_owned()])
         );
         assert_eq!(insert(&conn, &month, &rows, &|_| {})?, 3);
         assert_eq!(insert(&conn, &month, &rows, &|_| {})?, 0);

@@ -192,41 +192,54 @@ fn verify_owners(conn: &Oracle, plan: &Plan, ids: &[String], full: bool) -> Resu
     );
     Ok(count)
 }
-/// IDs found in no unit of HRD_KARYAWAN: cards of non-employees such as PJT, CS and visitors.
-/// IDs registered to another unit are not returned, so `verify_unit` still rejects them.
-pub fn unregistered(conn: &Oracle, plan: &Plan, ids: &[String]) -> Result<HashSet<String>> {
+/// Source IDs the monthly import must skip: an attendance ID has to belong to exactly
+/// one HRD_KARYAWAN row, of this unit. Unknown cards (PJT, CS, visitors), IDs of another
+/// unit and IDs shared by several rows are returned instead of failing the whole month.
+pub fn invalid_owners(conn: &Oracle, plan: &Plan, ids: &[String]) -> Result<HashSet<String>> {
     let (key, other) = if plan.mode.office() || plan.site == "FBNPAHLAWAN" {
         ("ABSENID", "NOABSEN")
     } else {
         ("NOABSEN", "ABSENID")
     };
     let has_other = conn.has("HRD_KARYAWAN", other)?;
-    let mut known = HashSet::new();
+    let mut owners = Vec::new();
     for chunk in ids.chunks(BATCH) {
         let names = id_names(chunk);
-        let binds = id_binds(&names, chunk);
+        let mut binds = id_binds(&names, chunk);
         let select = |col: &str| {
             format!(
-                "SELECT TRIM(CAST({col} AS VARCHAR2(128))) FROM HRD_KARYAWAN WHERE {col} IS NOT NULL {}",
+                "SELECT TRIM(CAST({col} AS VARCHAR2(128))),TRIM(IDDATA)
+            FROM HRD_KARYAWAN WHERE {col} IS NOT NULL {}",
                 id_filter(col, &names)
             )
         };
         let mut sql = select(key);
         if has_other {
-            sql.push_str(&format!(" UNION {}", select(other)));
+            // Same scope as verify_owners: the other column only counts for other units.
+            sql.push_str(&format!(
+                " UNION ALL {} AND (TRIM(IDDATA) IS NULL OR TRIM(IDDATA) <> :site)",
+                select(other)
+            ));
+            binds.push(("site", &plan.site));
         }
         metrics::record(1, 0, 0, 0);
         for record in conn.query_named(&sql, &binds)? {
-            if let Some(id) = record?.get::<_, Option<String>>(0)? {
-                known.insert(id);
+            let record = record?;
+            if let Some(id) = record.get::<_, Option<String>>(0)? {
+                owners.push((id, record.get::<_, Option<String>>(1)?.unwrap_or_default()));
             }
         }
     }
-    Ok(ids
-        .iter()
-        .filter(|id| !known.contains(*id))
+    Ok(invalid_from(&owners, ids, &plan.site))
+}
+fn invalid_from(owners: &[(String, String)], ids: &[String], site: &str) -> HashSet<String> {
+    ids.iter()
+        .filter(|id| {
+            let mut units = owners.iter().filter(|(o, _)| o == *id).map(|(_, u)| u);
+            !(units.next().is_some_and(|u| u == site) && units.next().is_none())
+        })
         .cloned()
-        .collect())
+        .collect()
 }
 fn check_owner(
     owners: &mut HashMap<String, String>,
@@ -520,6 +533,21 @@ mod tests {
             assert!(validate_month(&plan, &rows, &ids).is_err());
         }
         Ok(())
+    }
+    #[test]
+    fn monthly_skips_ids_that_are_not_unique_to_the_unit() {
+        let own = |id: &str, unit: &str| (id.to_owned(), unit.to_owned());
+        let owners = [
+            own("1", "KANPUS"),
+            own("2", "FSLKEBUN"),
+            own("3", "KANPUS"),
+            own("3", "FSLKEBUN"),
+            own("4", "KANPUS"),
+            own("4", "KANPUS"),
+        ];
+        let ids = ["1", "2", "3", "4", "5"].map(String::from);
+        let bad = invalid_from(&owners, &ids, "KANPUS");
+        assert_eq!(bad, ["2", "3", "4", "5"].map(String::from).into());
     }
     #[test]
     fn reject_shared_ids_in_either_order() {
