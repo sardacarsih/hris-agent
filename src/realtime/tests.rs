@@ -492,6 +492,13 @@ fn snapshot_round_trips_through_status_file() -> Result<()> {
     });
     let monthly = Panel {
         message: "Sinkronisasi 202612".into(),
+        failed: vec![Failure {
+            id: "1000326".into(),
+            name: "Contoh Nama".into(),
+            reason: "DUPLICATE_OWNER".into(),
+            events: 104,
+            last: "2026-12-16T16:46:53".parse()?,
+        }],
         ..Default::default()
     };
     let snap = Snapshot::capture(&daily, Some(&monthly), Utc::now());
@@ -502,11 +509,16 @@ fn snapshot_round_trips_through_status_file() -> Result<()> {
     assert_eq!((snap.p50, snap.p95), (Some(180), Some(180)));
     assert_eq!(snap.monthly_message, "Sinkronisasi 202612");
     assert_eq!(snap.failed[0].name, "Jay CS Lt.3");
+    assert_eq!(snap.monthly_skipped[0].events, 104);
     // A status file from a build without the review list still reads.
     let mut old = serde_json::to_value(&snap)?;
     old.as_object_mut().unwrap().remove("failed");
+    old.as_object_mut().unwrap().remove("monthly_skipped");
     std::fs::write(dir.path().join(STATUS_FILE), old.to_string())?;
-    assert!(Snapshot::read(dir.path()).is_some_and(|s| s.failed.is_empty()));
+    assert!(
+        Snapshot::read(dir.path())
+            .is_some_and(|s| s.failed.is_empty() && s.monthly_skipped.is_empty())
+    );
     Ok(())
 }
 

@@ -50,13 +50,15 @@ pub struct Output {
     pub message: String,
     pub rows: Vec<Vec<String>>,
     pub report: bool,
+    /// Monthly only: IDs whose punches were skipped, without Woowtime names.
+    pub skipped: Vec<crate::realtime::Failure>,
 }
 impl Output {
     fn punches(rows: &[Punch]) -> Self {
         Self {
             message: format!("{} catatan sumber", rows.len()),
             rows: rows.iter().map(Punch::display).collect(),
-            report: false,
+            ..Default::default()
         }
     }
     fn report(rows: Vec<Summary>) -> Self {
@@ -67,6 +69,7 @@ impl Output {
                 .map(|r| r.fields().map(String::from).into())
                 .collect(),
             report: true,
+            ..Default::default()
         }
     }
     fn status(s: &str) -> Self {
@@ -75,6 +78,27 @@ impl Output {
             ..Default::default()
         }
     }
+}
+/// One entry per skipped ID: its code, punch count and last punch, newest first.
+fn skip_summary(
+    rows: &[Punch],
+    bad: &std::collections::BTreeMap<String, &'static str>,
+) -> Vec<crate::realtime::Failure> {
+    let mut out: Vec<crate::realtime::Failure> = bad
+        .iter()
+        .filter_map(|(id, code)| {
+            let taps: Vec<_> = rows.iter().filter(|r| &r.id == id).map(|r| r.at).collect();
+            Some(crate::realtime::Failure {
+                id: id.clone(),
+                name: String::new(),
+                reason: (*code).to_owned(),
+                events: taps.len() as i64,
+                last: taps.into_iter().max()?,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| b.last.cmp(&a.last).then_with(|| a.id.cmp(&b.id)));
+    out
 }
 fn run_reader(cmd: &mut Command, timeout: Duration) -> Result<String> {
     let mut child = cmd
@@ -549,6 +573,7 @@ impl Sync<'_> {
             let conn = db::oracle(cfg)?;
             let mut inserted = 0;
             let mut skipped = String::new();
+            let mut skipped_ids = Vec::new();
             let importing = matches!(work.stage, Stage::Prepared(_));
             if let Some(ids) = work.affected.as_deref() {
                 ensure!(
@@ -566,27 +591,12 @@ impl Sync<'_> {
                     // month, and check only IDs that have punches (not all of HRD_KARYAWAN).
                     let bad = db::invalid_owners(&conn, p, &db::affected(rows))?;
                     if !bad.is_empty() {
+                        skipped_ids = skip_summary(rows, &bad);
                         let before = rows.len();
                         rows.retain(|r| !bad.contains_key(&r.id));
                         let n = before - rows.len();
                         self.log("lewati_id_tidak_valid", 0, n as u64)?;
-                        let group = |code: &str, label: &str| {
-                            let ids: Vec<_> = bad
-                                .iter()
-                                .filter(|(_, c)| **c == code)
-                                .map(|(id, _)| id.as_str())
-                                .collect();
-                            (!ids.is_empty())
-                                .then(|| format!("{} {label} ({})", ids.len(), ids.join(", ")))
-                        };
-                        let parts: Vec<_> = [
-                            group(db::INVALID_OWNER, "ID bukan karyawan KANPUS"),
-                            group(db::DUPLICATE_OWNER, "ID ganda di HRD"),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .collect();
-                        skipped = format!(" · {n} tap dilewati: {}", parts.join(", "));
+                        skipped = format!(" · {n} tap dari {} ID dilewati", bad.len());
                     }
                     let ids = db::affected(rows);
                     if !ids.is_empty() {
@@ -644,6 +654,7 @@ impl Sync<'_> {
                 "{inserted} masuk Oracle · {} rekap dikirim{skipped}",
                 out.rows.len()
             );
+            out.skipped = skipped_ids;
             out
         };
         self.completed = self.attempted;
@@ -712,6 +723,37 @@ fn demo() -> Result<Vec<Punch>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn skipped_ids_list_taps_and_last_punch() -> Result<()> {
+        let rows = read_log(
+            "7\t2024-02-02 07:00:00\t1\t1\n7\t2024-02-03 17:00:00\t1\t1\n8\t2024-02-05 07:30:00\t1\t1\n1\t2024-02-06 07:00:00\t1\t1",
+            false,
+        )?;
+        let bad = std::collections::BTreeMap::from([
+            ("7".to_owned(), crate::db::DUPLICATE_OWNER),
+            ("8".to_owned(), crate::db::INVALID_OWNER),
+        ]);
+        let list = skip_summary(&rows, &bad);
+        let got: Vec<_> = list
+            .iter()
+            .map(|f| {
+                (
+                    f.id.as_str(),
+                    f.reason.as_str(),
+                    f.events,
+                    f.last.to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("8", "INVALID_OWNER", 1, "2024-02-05 07:30:00".to_owned()),
+                ("7", "DUPLICATE_OWNER", 2, "2024-02-03 17:00:00".to_owned()),
+            ]
+        );
+        Ok(())
+    }
     #[test]
     fn source_changes() -> Result<()> {
         let mut rows = demo()?;
