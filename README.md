@@ -222,7 +222,7 @@ cargo +stable-x86_64-pc-windows-msvc test --locked --release --features staging 
 
 [Windows CI and Release](https://github.com/sardacarsih/hris-agent/actions/workflows/windows.yml) berjalan untuk push ke `main`, pull request ke `main`, tag versi, dan pemicu manual **Run workflow**. Runner Windows memeriksa format dan Clippy, membangun kedua executable, lalu menjalankan tes lokal termasuk Access, PostgreSQL, dan HTTP. Tes Oracle dan MySQL staging memerlukan lingkungan terpisah.
 
-Setelah tes lulus, unduh artefak `hris-agent-windows` dari halaman run selama 14 hari. Isinya berupa ZIP dan berkas checksum SHA-256. Untuk membuat paket yang sama secara lokal, jalankan `pwsh -NoProfile -File .\package.ps1 -Version v1.0.0` setelah build.
+Setelah tes lulus, unduh artefak `hris-agent-windows` dari halaman run selama 14 hari. Isinya berupa ZIP dan berkas checksum SHA-256. Untuk membuat paket yang sama secara lokal, jalankan `pwsh -NoProfile -File .\package.ps1 -Version v1.1.0` setelah build.
 
 ### Menerbitkan versi
 
@@ -231,18 +231,18 @@ Hanya push **tag versi baru** yang menerbitkan GitHub Release. Pilih commit yang
 ```powershell
 git switch main
 git pull --ff-only origin main
-git tag -a v1.0.0 -m "HRIS Agent v1.0.0"
-git push origin refs/tags/v1.0.0
+git tag -a v1.1.0 -m "HRIS Agent v1.1.0"
+git push origin refs/tags/v1.1.0
 ```
 
-Tag seperti `v1.0.0` atau `1.0.0` menghasilkan rilis stabil. Tag seperti `v1.1.0-rc.1` menghasilkan prarilis. Workflow memeriksa ulang commit dan checksum sebelum mengunggah ZIP serta berkas `.sha256`. Perbaikan untuk rilis yang sudah terbit menggunakan tag versi baru.
+Tag seperti `v1.1.0` atau `1.1.0` menghasilkan rilis stabil. Tag seperti `v1.2.0-rc.1` menghasilkan prarilis. Workflow memeriksa ulang commit dan checksum sebelum mengunggah ZIP serta berkas `.sha256`. Perbaikan untuk rilis yang sudah terbit menggunakan tag versi baru.
 
 ### Memeriksa unduhan
 
 Unduh ZIP dan berkas `.sha256` dari rilis yang sama ke satu folder. Jalankan perintah berikut dengan nama ZIP yang sesuai sebelum mengekstrak paket.
 
 ```powershell
-$zip = 'hris-agent-v1.0.0-windows-x64.zip'
+$zip = 'hris-agent-v1.1.0-windows-x64.zip'
 $expected = (Get-Content -LiteralPath "$zip.sha256" -Raw).Split(' ')[0]
 if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {
     throw 'Checksum berbeda. Unduh ulang paket sebelum menjalankannya.'

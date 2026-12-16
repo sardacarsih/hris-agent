@@ -381,7 +381,11 @@ impl App {
                     }
                 }
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    ui.label(label("HRIS Trigger   /   1.0.0", 12., Color32::LIGHT_GRAY));
+                    ui.label(label(
+                        concat!("HRIS Trigger   /   ", env!("CARGO_PKG_VERSION")),
+                        12.,
+                        Color32::LIGHT_GRAY,
+                    ));
                     ui.add_space(6.);
                     ui.label(label(
                         format!("{} pemantauan aktif", self.timers.len() + self.office.len()),
