@@ -67,7 +67,7 @@ flowchart LR
 
 Layanan unggah eksternal harus menyimpan berkas di lokasi yang dibaca mode **Terima di server**. HRIS Agent tidak menjalankan server HTTP.
 
-Lihat [alur absensi Kanpus](docs/alur-kanpus.md) untuk jalur trigger dari mesin finger sampai aplikasi mobile.
+Lihat [Proses absensi Kanpus](docs/alur-kanpus.md) untuk alur harian dan bulanan, aturan ID absen, layar status dan penanganan masalah.
 
 Untuk **Kebun** dan **Terima di server**, nonaktifkan **Bulan ini** jika ingin memilih tanggal rekap dalam satu bulan. Gunakan format `DD-MM-YYYY`. Setiap mode menyimpan pilihan periode sendiri. Rentang pembacaan sumber tetap mengikuti tabel di atas.
 
@@ -111,7 +111,7 @@ Setelah memeriksa koneksi staging, ubah `HRIS_LIVE=YES` dan buka ulang aplikasi.
 - **Mulai otomatis** mengaktifkan mode yang dipilih. Aktifkan harian dan bulanan secara terpisah. **Hentikan** membiarkan pekerjaan aktif selesai dan membatalkan pemeriksaan berikutnya.
 - **Kanpus harian** pada contoh baru memakai `HRIS_SYNC_MODE=trigger`. Gunakan executable dan skrip dari versi yang sama. Mulai `1.1.1-rc.1`, jalur ini diuji pada PostgreSQL 9.3.3 bawaan Woowtime dan 18.1. DBA memasang outbox terlebih dahulu di staging. Jalankan **Tes sumber** dalam mode baca untuk memeriksa pemasangan. Baca [panduan trigger, pemulihan dan rollback](docs/outbox.md).
 - Konfigurasi tanpa `HRIS_SYNC_MODE` memilih `polling`. Pemeriksaan harian membaca jendela 15 menit dan merekonsiliasi hari ini setiap lima menit. **Kebun** memeriksa isi saat jumlah berubah atau tiap lima menit. Klien dan server membaca isi sumber setiap siklus.
-- **Kanpus bulanan** memeriksa jadwal per 30 detik ketika pemantauan bulanan aktif. Tanggal 1 mencakup periode bulan sebelumnya. Saat mode trigger aktif, selesaikan antrean dan koreksi periode terkait terlebih dahulu.
+- **Kanpus bulanan** memeriksa jadwal per 30 detik ketika pemantauan bulanan aktif. Tanggal 1 mencakup periode bulan sebelumnya. Saat mode trigger aktif, selesaikan antrean dan koreksi periode terkait terlebih dahulu. Lihat [bagian Bulanan](docs/alur-kanpus.md#bulanan).
 - **Impor ke Oracle saja** menyimpan catatan mentah. **Kirim rekap saja** menerbitkan hasil Oracle tanpa membaca ulang sumber. **Reset penghitung** menerima posisi sumber saat ini tanpa mengimpor data.
 
 ### Windows service (Kanpus)
@@ -130,7 +130,7 @@ sc.exe start HRISAgent
 
 Jika worker berhenti karena error, service keluar dengan kode gagal dan Windows memulainya ulang sesuai `sc failure`. **Stop** menunggu batch aktif selesai. Alasan berhenti tercatat di `state\sync.log` dengan awalan `service:`.
 
-Selama service aktif, buka `hristrigger.exe` untuk melihat layar **Sinkronisasi Kanpus**. Layar ini hanya membaca `state\status.json` yang ditulis service setiap detik: status service, koneksi Woowtime, Oracle dan MySQL, antrean, gagal, jadwal bulanan berikutnya, dan 50 karyawan terakhir yang diproses. Tombol **Mulai service** atau **Hentikan service** membutuhkan aplikasi yang dibuka sebagai Administrator. **Pulihkan** kiriman tertunda hanya aktif saat service berhenti. Jangan menjalankan **Mulai otomatis** dari aplikasi lama di komputer lain untuk tujuan yang sama.
+Selama service aktif, buka `hristrigger.exe` untuk melihat layar **Sinkronisasi Kanpus**. Layar ini hanya membaca `state\status.json` yang ditulis service setiap detik. Isinya dijelaskan di [Layar status](docs/alur-kanpus.md#layar-status). Tombol **Mulai service** atau **Hentikan service** membutuhkan aplikasi yang dibuka sebagai Administrator. **Pulihkan** kiriman tertunda hanya aktif saat service berhenti. Jangan menjalankan **Mulai otomatis** dari aplikasi lama di komputer lain untuk tujuan yang sama.
 
 Untuk melepas service:
 
@@ -141,7 +141,7 @@ sc.exe delete HRISAgent
 
 ### Kinerja Kanpus
 
-Dalam mode trigger, notifikasi PostgreSQL membangunkan worker Rust. Worker mengambil maksimal 500 event per klaim dan menyimpan kemajuan commit Oracle per event di SQLite. Hanya rekap yang berubah ditulis ke MySQL. Jika koneksi terputus, Agent memeriksa kembali antrean setelah tersambung. Operator meninjau perubahan dan penghapusan sumber serta kegagalan permanen berstatus `FAILED`.
+Dalam mode trigger, notifikasi PostgreSQL membangunkan worker Rust. Worker mengambil maksimal 500 event per klaim, dan hanya rekap yang berubah yang ditulis ke MySQL. Event berstatus `FAILED` ditinjau melalui panel **Perlu ditinjau**. Lihat [Proses absensi Kanpus](docs/alur-kanpus.md#harian).
 
 Dalam mode polling, saat ada catatan baru di jendela harian, aplikasi memeriksa jumlah sumber dan membatasi rekap Oracle ke ID terdampak. Jika jumlah berbeda dari perkiraan, aplikasi membaca ulang seluruh hari. SQLite menyimpan cakupan ID untuk pemulihan. **Sinkron sekali** tetap membaca periode lengkap.
 
@@ -151,7 +151,7 @@ Lihat [panduan optimasi database](docs/database.md) untuk inventarisasi indeks, 
 
 ### Perlindungan data
 
-Oracle harus menyediakan `HRD_KARYAWAN.IDDATA`. Kanpus dan FBNPAHLAWAN menggunakan `ABSENID`. Unit kebun lainnya menggunakan `NOABSEN`. Aplikasi menolak ID yang tidak terdaftar untuk unit aktif atau ambigu lintas unit.
+Oracle harus menyediakan `HRD_KARYAWAN.IDDATA`. Kanpus dan FBNPAHLAWAN menggunakan `ABSENID`. Unit kebun lainnya menggunakan `NOABSEN`. Untuk unit kebun dan pemeriksaan manual, aplikasi menolak ID yang tidak terdaftar untuk unit aktif atau ambigu lintas unit. Kanpus mengikuti [aturan ID absen](docs/alur-kanpus.md#aturan-id-absen): setiap ID harus milik tepat satu karyawan KANPUS. ID yang melanggar menjadi `FAILED` di harian dan dilewati di bulanan, tanpa menghentikan karyawan lain.
 
 Impor Oracle melewati kombinasi ID dan waktu yang sudah ada dengan presisi satu detik. Penghapusan massal Oracle dinonaktifkan. **Biarkan `HRIS_REPLACE_MONTH=NO`** karena nilai `YES` memblokir impor bulanan. Pengaturan ini tidak membatalkan penggantian rekap bulanan di MySQL.
 
