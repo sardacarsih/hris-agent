@@ -1136,13 +1136,14 @@ dependencies = [
 
 [[package]]
 name = "hristrigger"
-version = "1.1.0"
+version = "1.1.1-rc.1"
 dependencies = [
  "anyhow",
  "chrono",
  "dotenvy",
  "eframe",
  "futures-util",
+ "getrandom 0.4.4",
  "oracle",
  "reqwest",
  "serde",

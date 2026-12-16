@@ -1,5 +1,5 @@
 # Run with pwsh -File after build.ps1
-param([switch]$Benchmark,[switch]$OutboxMySql)
+param([switch]$Benchmark,[switch]$OutboxMySql,[switch]$WoowtimeSchema)
 if (!$OutboxMySql) { $env:HRIS_FIXTURE_OUTBOX_MYSQL=$null }
 elseif (!$env:HRIS_FIXTURE_OUTBOX_MYSQL) { throw 'Set HRIS_FIXTURE_OUTBOX_MYSQL for the disposable MySQL database' }
 $ErrorActionPreference='Stop'
@@ -29,7 +29,13 @@ $cluster=Join-Path $dir 'db'
 $pwfile=Join-Path $dir 'pgpw'
 $env:PGPASSWORD=[guid]::NewGuid().ToString('N')
 Set-Content -LiteralPath $pwfile -Value $env:PGPASSWORD -Encoding ascii
-initdb -D $cluster --no-locale -E UTF8 -A scram-sha-256 -U demo --pwfile=$pwfile | Out-Null
+$pgVersion = (initdb --version)
+if ($LASTEXITCODE -or !($pgVersion -match 'PostgreSQL\) (\d+)\.(\d+)')) { throw 'Unknown initdb version' }
+$major = [int]$Matches[1]
+if ($major -lt 9 -or ($major -eq 9 -and [int]$Matches[2] -lt 3)) { throw 'PostgreSQL 9.3 or newer required' }
+$auth = if ($major -eq 9) { 'md5' } else { 'scram-sha-256' }
+Write-Host "Disposable cluster: $pgVersion"
+initdb -D $cluster --no-locale -E UTF8 -A $auth -U demo --pwfile=$pwfile | Out-Null
 if($LASTEXITCODE){throw 'initdb failed'}
 pg_ctl -D $cluster -l (Join-Path $dir 'pg.log') -o "-h 127.0.0.1 -p $port" -w start
 if($LASTEXITCODE){throw 'pg_ctl failed'}
@@ -48,10 +54,14 @@ INSERT INTO checkinout VALUES (17,CURRENT_DATE + time '06:45','A'), (18,CURRENT_
     psql @pgargs -d postgres -c 'CREATE DATABASE outbox_test'
     if($LASTEXITCODE){throw 'Outbox database failed'}
     function Invoke-OutboxScript([string]$Name){
-        psql @pgargs -d outbox_test -v agent_role=agent_reader -f (Join-Path $root "tools/outbox/$Name.sql") | Out-Null
+        $user = if ($Name -eq 'verify') { 'agent_reader' } else { 'demo' }
+        psql -X -h 127.0.0.1 -p $port -U $user -d outbox_test -v ON_ERROR_STOP=1 -v agent_role=agent_reader -f (Join-Path $root "tools/outbox/$Name.sql") | Out-Null
         if($LASTEXITCODE){throw "Outbox $Name failed"}
     }
-    $setup="CREATE TABLE checkinout(userid integer, checktime timestamptz, checktype text); CREATE ROLE agent_reader LOGIN PASSWORD '$env:PGPASSWORD';"
+    $columns = if ($major -eq 9 -or $WoowtimeSchema) {
+        'userid varchar, checktime timestamp, checktype varchar'
+    } else { 'userid integer, checktime timestamptz, checktype text' }
+    $setup="CREATE TABLE checkinout($columns); CREATE ROLE agent_reader LOGIN PASSWORD '$env:PGPASSWORD';"
     $setup | psql @pgargs -d outbox_test | Out-Null
     if($LASTEXITCODE){throw 'Outbox fixture setup failed'}
     foreach($script in 'inventory','install','grants','verify'){Invoke-OutboxScript $script}
@@ -59,19 +69,34 @@ INSERT INTO checkinout VALUES (17,CURRENT_DATE + time '06:45','A'), (18,CURRENT_
     # The desktop executable uses the Windows GUI subsystem. Wait before stopping PostgreSQL.
     $stdout = Join-Path $dir 'test-output.txt'
     $stderr = Join-Path $dir 'test-errors.txt'
-    $arguments = if ($OutboxMySql) { '--include-ignored --test-threads=1 --nocapture' } else { '--include-ignored' }
+    # Both Access tests open the same Jet file. Run them sequentially.
+    $arguments = '--include-ignored --test-threads=1'
+    $env:HRIS_FIXTURE_BENCHMARK = if ($Benchmark) { '1' } else { $null }
+    if ($OutboxMySql -or $Benchmark) { $arguments += ' --nocapture' }
     $suite = Start-Process -FilePath $testExe -ArgumentList $arguments -WindowStyle Hidden `
         -Wait -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
     Get-Content -LiteralPath $stdout, $stderr
     if ($suite.ExitCode -ne 0) { throw "Tests failed with exit code $($suite.ExitCode)" }
     if ($Benchmark) {
-        psql @pgargs -d outbox_test -f (Join-Path $PSScriptRoot 'outbox_benchmark.sql')
-        if($LASTEXITCODE){throw 'Trigger benchmark failed'}
         psql -X -h 127.0.0.1 -p $port -U demo -d postgres -v ON_ERROR_STOP=1 -f (Join-Path $root 'tools/explain/woowtime.sql')
         if($LASTEXITCODE){throw 'PostgreSQL EXPLAIN failed'}
         psql -X -h 127.0.0.1 -p $port -U demo -d postgres -v ON_ERROR_STOP=1 -f (Join-Path $PSScriptRoot 'benchmark.sql')
         if($LASTEXITCODE){throw 'PostgreSQL benchmark failed'}
     }
+    # Manual retry must keep corrections in review, including with psql 9.3.
+    $id = psql @pgargs -d outbox_test -At -c "SELECT min(event_id) FROM hris_agent.attendance_outbox WHERE operation='DELETE' AND status='FAILED'"
+    if($LASTEXITCODE -or $id -notmatch '^\d+$'){throw 'Missing correction fixture'}
+    $retryScript = Join-Path $root 'tools/outbox/retry.sql'
+    psql @pgargs -d outbox_test -v event_id=$id -f $retryScript | Out-Null
+    if($LASTEXITCODE){throw 'Correction review failed'}
+    $status = psql @pgargs -d outbox_test -At -c "SELECT status FROM hris_agent.attendance_outbox WHERE event_id=$id"
+    if($LASTEXITCODE -or $status -ne 'FAILED'){throw 'Correction escaped review'}
+    $id = psql @pgargs -d outbox_test -qAt -c "INSERT INTO hris_agent.attendance_outbox(operation,userid,checktime,event_day,status) VALUES('INSERT','0099',now(),current_date,'FAILED') RETURNING event_id"
+    if($LASTEXITCODE -or $id -notmatch '^\d+$'){throw 'Missing retry fixture'}
+    psql @pgargs -d outbox_test -v event_id=$id -f $retryScript | Out-Null
+    if($LASTEXITCODE){throw 'Retry failed'}
+    $status = psql @pgargs -d outbox_test -At -c "SELECT status FROM hris_agent.attendance_outbox WHERE event_id=$id"
+    if($LASTEXITCODE -or $status -ne 'RETRY'){throw 'Reviewed INSERT not retried'}
     Invoke-OutboxScript 'disable'
     Invoke-OutboxScript 'enable'
     Invoke-OutboxScript 'verify'
@@ -79,6 +104,7 @@ INSERT INTO checkinout VALUES (17,CURRENT_DATE + time '06:45','A'), (18,CURRENT_
     psql @pgargs -d outbox_test -c "SELECT count(*) AS retained_after_rollback FROM hris_agent.attendance_outbox"
     if($LASTEXITCODE){throw 'Queue retention failed'}
 }finally{
+    $env:HRIS_FIXTURE_BENCHMARK=$null
     $env:HRIS_FIXTURE_OUTBOX=$null
     pg_ctl -D $cluster -m fast -w stop
     $env:PGPASSWORD=$null

@@ -1,13 +1,9 @@
 \set ON_ERROR_STOP on
-\if :{?source_schema}
-\else
-  \set source_schema public
-\endif
-\if :{?channel}
-\else
-  \set channel hris_attendance
-\endif
--- One-time DBA migration, PostgreSQL 13+. Do not overwrite an unrelated schema.
+\set source_schema :source_schema
+SELECT coalesce(nullif(:'source_schema',':source_schema'),'public') AS source_schema \gset
+\set channel :channel
+SELECT coalesce(nullif(:'channel',':channel'),'hris_attendance') AS channel \gset
+-- One-time DBA migration, PostgreSQL 9.3+. Do not overwrite an unrelated schema.
 BEGIN;
 SET LOCAL lock_timeout='5s';
 SET LOCAL search_path=pg_catalog;
@@ -15,7 +11,9 @@ CREATE SCHEMA hris_agent;
 REVOKE ALL ON SCHEMA hris_agent FROM PUBLIC;
 CREATE TABLE hris_agent.source (
  singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
- stream_id uuid NOT NULL DEFAULT gen_random_uuid(),
+ -- Non-secret installation identity. No pgcrypto/uuid-ossp extension required.
+ stream_id uuid NOT NULL DEFAULT md5(current_database() || clock_timestamp()::text ||
+     txid_current()::text || random()::text)::uuid,
  source_table regclass NOT NULL,
  channel text NOT NULL CHECK(channel ~ '^[a-z_][a-z0-9_]{0,62}$'),
  installed_at timestamptz NOT NULL DEFAULT clock_timestamp()
@@ -37,7 +35,7 @@ CREATE TABLE hris_agent.attendance_outbox AS
         userid::text AS old_userid,checktime AS old_checktime,checktype::text AS old_checktype
  FROM :"source_schema".checkinout WITH NO DATA;
 ALTER TABLE hris_agent.attendance_outbox
- ADD event_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ ADD event_id bigserial PRIMARY KEY,
  ADD operation text NOT NULL CHECK(operation IN ('INSERT','UPDATE','DELETE')),
  ADD event_day date,
  ADD status text NOT NULL DEFAULT 'PENDING' CHECK(status IN ('PENDING','PROCESSING','RETRY','DONE','FAILED')),
@@ -65,15 +63,22 @@ CREATE FUNCTION hris_agent.capture_attendance() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET timezone='Asia/Jakarta'
 AS $$
 BEGIN
- IF TG_OP='UPDATE' AND (OLD.userid::text, OLD.checktime, OLD.checktype::text)
-    IS NOT DISTINCT FROM (NEW.userid::text, NEW.checktime, NEW.checktype::text) THEN
-    RETURN NULL;
+ IF TG_OP='UPDATE' THEN
+    IF (OLD.userid::text, OLD.checktime, OLD.checktype::text)
+       IS NOT DISTINCT FROM (NEW.userid::text, NEW.checktime, NEW.checktype::text) THEN
+       RETURN NULL;
+    END IF;
  END IF;
  IF TG_OP='INSERT' THEN
     INSERT INTO hris_agent.attendance_outbox(operation,userid,checktime,checktype,event_day,status,error_code)
     SELECT TG_OP,NEW.userid::text,NEW.checktime,NEW.checktype::text,NEW.checktime::date,
         CASE WHEN valid THEN 'PENDING' ELSE 'FAILED' END, CASE WHEN NOT valid THEN 'INVALID_SOURCE' END
     FROM (SELECT COALESCE(trim(NEW.userid::text),'')<>'' AND NEW.checktime IS NOT NULL AND isfinite(NEW.checktime) AS valid) v;
+ ELSIF TG_OP='DELETE' THEN
+    INSERT INTO hris_agent.attendance_outbox(operation,event_day,old_userid,old_checktime,
+         old_checktype,status,error_code)
+    VALUES(TG_OP,OLD.checktime::date,OLD.userid::text,OLD.checktime,OLD.checktype::text,
+         'FAILED','CORRECTION_REVIEW');
  ELSE
     INSERT INTO hris_agent.attendance_outbox(operation,userid,checktime,checktype,event_day,
          old_userid,old_checktime,old_checktype,status,error_code)
@@ -86,5 +91,5 @@ END $$;
 REVOKE ALL ON FUNCTION hris_agent.capture_attendance() FROM PUBLIC;
 CREATE TRIGGER trg_hris_attendance
  AFTER INSERT OR UPDATE OR DELETE ON :"source_schema".checkinout
- FOR EACH ROW EXECUTE FUNCTION hris_agent.capture_attendance(:'channel');
+ FOR EACH ROW EXECUTE PROCEDURE hris_agent.capture_attendance(:'channel');
 COMMIT;

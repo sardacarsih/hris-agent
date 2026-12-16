@@ -56,7 +56,7 @@ Jalankan skrip berikut secara terpisah pada staging yang mewakili volume sebenar
 
 | Sistem | Pemeriksaan | Kandidat untuk dibandingkan |
 |---|---|---|
-| [PostgreSQL](../tools/explain/woowtime.sql) | ANALYZE menjalankan SELECT. Bandingkan baris, buffer, sort, waktu, serta biaya COUNT per bulan. | `checkinout(checktime)` atau `(checktime,userid) INCLUDE(checktype)` |
+| [PostgreSQL](../tools/explain/woowtime.sql) | ANALYZE menjalankan SELECT. Bandingkan baris, buffer, sort, waktu, serta biaya COUNT per bulan. | `checkinout(checktime)` atau `(checktime,userid)` pada PostgreSQL 9.3. Uji juga `INCLUDE(checktype)` mulai PostgreSQL 11. |
 | [Oracle](../tools/explain/oracle.sql) | Periksa statistik tabel dan duplikasi. Gunakan SQL ID dan child cursor staging dengan akses V$SQL serta DBMS_XPLAN. Bandingkan A-Rows, E-Rows, Starts, Buffers dan ruang sementara. | Prioritaskan `HRD_FINGER(IDKARYAWAN,ABSENSI)`, lalu `HRD_KARYAWAN(IDDATA,NONAKTIF,ABSENID)`, `HRD_IZIN(NOABSEN,DARI)` dan `HRD_LIBURNASIONAL(IDDATA,TGLLIBUR)` jika IDDATA ada. |
 | [MySQL](../tools/explain/mysql.sql) | Pilih contoh menurut tipe kolom. Gunakan EXPLAIN FORMAT=JSON untuk DML. Periksa juga biaya validasi DISTINCT tanggal historis. | `hrd_absensi(IDDATA,TANGGAL,ABSENID)` |
 

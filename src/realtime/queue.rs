@@ -1,14 +1,31 @@
 use super::*;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::task::JoinHandle;
+
+// The DBA verification script uses the same query with psql's single-row terminator.
+fn check_sql() -> &'static str {
+    include_str!("../../sql/outbox_check.sql")
+        .trim_end()
+        .trim_end_matches(r"\gset")
+}
+
+pub(super) fn claim_sql(version: i32) -> &'static str {
+    const QUERY: &str = include_str!("../../sql/outbox_claim.sql");
+    // Agents serialize on the same transaction lock on every version.
+    // On 9.3/9.4 a competing external lock is bounded by lock_timeout.
+    static LEGACY: LazyLock<String> = LazyLock::new(|| QUERY.replace(" SKIP LOCKED", ""));
+    if version < 90500 { &LEGACY } else { QUERY }
+}
 
 #[derive(Clone)]
 pub(super) struct Queue {
     pub pool: PgPool,
     pub stream: String,
     pub settings: Settings,
+    claim_sql: &'static str,
 }
 #[derive(Clone, Debug)]
 pub(super) struct Event {
@@ -61,10 +78,8 @@ impl Queue {
                 sqlx::query("SELECT set_config('TimeZone','Asia/Jakarta',false),set_config('statement_timeout','15s',false),set_config('lock_timeout','3s',false)").execute(c).await?;
                 Ok(())
              })).connect(&url).await?;
-            let (stream, channel): (String, String) =
-                sqlx::query_as(include_str!("../../sql/outbox_check.sql"))
-                    .fetch_one(&pool)
-                    .await?;
+            let (stream, channel, version): (String, String, i32) =
+                sqlx::query_as(check_sql()).fetch_one(&pool).await?;
             ensure!(
                 settings.channel == channel,
                 "Channel PostgreSQL tidak sesuai"
@@ -73,17 +88,17 @@ impl Queue {
                 pool,
                 stream,
                 settings,
+                claim_sql: claim_sql(version),
             })
         })
     }
     pub fn verify(&self) -> Result<()> {
-        let (stream, channel): (String, String) = db::timed(async {
-            Ok(sqlx::query_as(include_str!("../../sql/outbox_check.sql"))
-                .fetch_one(&self.pool)
-                .await?)
-        })?;
+        let (stream, channel, version): (String, String, i32) =
+            db::timed(async { Ok(sqlx::query_as(check_sql()).fetch_one(&self.pool).await?) })?;
         ensure!(
-            stream == self.stream && channel == self.settings.channel,
+            stream == self.stream
+                && channel == self.settings.channel
+                && self.claim_sql == claim_sql(version),
             "Sumber antrean berubah"
         );
         Ok(())
@@ -92,20 +107,21 @@ impl Queue {
         db::timed(async {
             let mut tx = self.pool.begin().await?;
             // Serialize selection across agents, never hold this lock across Oracle/MySQL.
-            sqlx::query("SELECT pg_advisory_xact_lock(721637801,1)")
-                .execute(&mut *tx)
-                .await?;
-            let token:String=sqlx::query_scalar("SELECT gen_random_uuid()::text FROM hris_agent.source WHERE stream_id=$1::text::uuid")
+            sqlx::query("SELECT pg_advisory_xact_lock(721637801,1) FROM hris_agent.source WHERE stream_id=$1::text::uuid")
                 .bind(&self.stream).fetch_one(&mut *tx).await?;
+            let mut random = [0u8; 16];
+            getrandom::fill(&mut random)
+                .map_err(|_| anyhow::anyhow!("Gagal membuat token klaim"))?;
+            let token = format!("{:032x}", u128::from_be_bytes(random));
             sqlx::query(
                 "UPDATE hris_agent.attendance_outbox SET status='RETRY',available_at=now(),
                 claim_token=NULL,claimed_at=NULL,error_code='EXPIRED'
-                WHERE status='PROCESSING' AND claimed_at<=now()-make_interval(secs=>$1::int)",
+                WHERE status='PROCESSING' AND claimed_at<=now()-($1::int * interval '1 second')",
             )
             .bind(self.settings.lease)
             .execute(&mut *tx)
             .await?;
-            let rows = sqlx::query(include_str!("../../sql/outbox_claim.sql"))
+            let rows = sqlx::query(self.claim_sql)
                 .bind(self.settings.batch)
                 .bind(&token)
                 .fetch_all(&mut *tx)
@@ -146,9 +162,9 @@ impl Queue {
         });
         Ok(Lease { handle, lost })
     }
-    async fn renew(&self, token: &str) -> Result<u64> {
+    pub(super) async fn renew(&self, token: &str) -> Result<u64> {
         Ok(sqlx::query("UPDATE hris_agent.attendance_outbox SET claimed_at=clock_timestamp()
-          WHERE status='PROCESSING' AND claim_token=$1::text::uuid AND claimed_at>now()-make_interval(secs=>$2::int)")
+          WHERE status='PROCESSING' AND claim_token=$1::text::uuid AND claimed_at>now()-($2::int * interval '1 second')")
           .bind(token).bind(self.settings.lease).execute(&self.pool).await?.rows_affected())
     }
     pub fn owns(&self, token: &str, ids: &[i64]) -> Result<()> {
@@ -158,7 +174,7 @@ impl Queue {
         let n: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM hris_agent.attendance_outbox o
             WHERE status='PROCESSING' AND claim_token=$1::text::uuid AND event_id=ANY($2)
-              AND claimed_at>now()-make_interval(secs=>$3::int)
+              AND claimed_at>now()-($3::int * interval '1 second')
               AND NOT EXISTS (SELECT 1 FROM hris_agent.attendance_outbox x
                 WHERE x.operation<>'INSERT' AND x.status='FAILED'
                 AND ((x.old_userid=o.userid AND x.old_checktime::date=o.event_day)
@@ -187,11 +203,11 @@ impl Queue {
             let mut tx = self.pool.begin().await?;
             let updated=sqlx::query("UPDATE hris_agent.attendance_outbox SET status=$3,
                 retry_count=retry_count+CASE WHEN $3='RETRY' THEN 1 ELSE 0 END,
-                available_at=now()+make_interval(secs=>$5::int),claim_token=NULL,claimed_at=NULL,
+                available_at=now()+($5::int * interval '1 second'),claim_token=NULL,claimed_at=NULL,
                 processed_at=CASE WHEN $3='DONE' THEN clock_timestamp() END,
                 outcome=CASE WHEN $3='DONE' THEN $4::text END,error_code=CASE WHEN $3<>'DONE' THEN $4::text END
               WHERE event_id=ANY($1) AND status='PROCESSING' AND claim_token=$2::text::uuid
-                AND claimed_at>now()-make_interval(secs=>$6::int)")
+                AND claimed_at>now()-($6::int * interval '1 second')")
                .bind(ids).bind(token).bind(state).bind(code).bind(delay).bind(self.settings.lease)
                .execute(&mut *tx).await?.rows_affected();
             ensure!(updated == ids.len() as u64, "ACK ditolak, klaim berubah");
@@ -241,7 +257,7 @@ impl Queue {
         db::timed(async {
             Ok(sqlx::query(
                 "DELETE FROM hris_agent.attendance_outbox
-            WHERE status='DONE' AND processed_at<now()-make_interval(days=>$1::int)",
+            WHERE status='DONE' AND processed_at<now()-($1::int * interval '1 day')",
             )
             .bind(self.settings.retention)
             .execute(&self.pool)
@@ -250,13 +266,13 @@ impl Queue {
         })
     }
     pub async fn stats(&self) -> Result<Counts> {
-        let r=sqlx::query("SELECT count(*) FILTER(WHERE status='PENDING'),
-                count(*) FILTER(WHERE status='PROCESSING'),count(*) FILTER(WHERE status='RETRY'),
-                count(*) FILTER(WHERE status='FAILED'),
+        let r=sqlx::query("SELECT count(CASE WHEN status='PENDING' THEN 1 END),
+                count(CASE WHEN status='PROCESSING' THEN 1 END),count(CASE WHEN status='RETRY' THEN 1 END),
+                count(CASE WHEN status='FAILED' THEN 1 END),
                 (SELECT count(*) FROM hris_agent.attendance_outbox WHERE status='DONE' AND processed_at>=current_date),
-                COALESCE(extract(epoch from now()-min(created_at) FILTER(WHERE status<>'FAILED'))::bigint,0),
+                COALESCE(extract(epoch from now()-min(CASE WHEN status<>'FAILED' THEN created_at END))::bigint,0),
                 (SELECT max(created_at) FROM hris_agent.attendance_outbox),
-                min(available_at) FILTER(WHERE status='RETRY')
+                min(CASE WHEN status='RETRY' THEN available_at END)
                 FROM hris_agent.attendance_outbox WHERE status<>'DONE'").fetch_one(&self.pool).await?;
         Ok(Counts {
             pending: r.try_get(0)?,

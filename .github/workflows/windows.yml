@@ -65,6 +65,12 @@ jobs:
       - name: Run unit tests and local Access, PostgreSQL and HTTP integration tests
         run: pwsh -NoProfile -File .\tests\fixtures.ps1
 
+      - name: Test Woowtime varchar IDs and timestamps without time zone
+        run: pwsh -NoProfile -File .\tests\fixtures.ps1 -WoowtimeSchema
+
+      - name: Test pre-activation reconciliation
+        run: pwsh -NoProfile -File .\tests\reconcile.ps1
+
       - name: Create and verify Windows ZIP and checksum
         run: |
           $version = "0.0.0-ci.$env:GITHUB_RUN_ID.$env:GITHUB_RUN_ATTEMPT"
