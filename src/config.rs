@@ -68,3 +68,71 @@ impl Config {
         .into()
     }
 }
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub trigger: bool,
+    pub channel: String,
+    pub batch: i64,
+    pub debounce: u64,
+    pub recovery: u64,
+    pub lease: i32,
+    pub retention: i32,
+    pub reconcile: u64,
+    pub lookback: i64,
+    pub poll: u64,
+    pub monthly: chrono::NaiveTime,
+    pub previous: chrono::NaiveTime,
+    pub retry: bool,
+    pub retry_max: i32,
+}
+impl Config {
+    pub fn settings(&self) -> Result<Settings> {
+        let number = |key: &str, default: u64, min: u64, max: u64| -> Result<u64> {
+            let n = self
+                .get(key, &default.to_string())
+                .parse()
+                .with_context(|| format!("Periksa {key}"))?;
+            anyhow::ensure!((min..=max).contains(&n), "{key} harus {min}..{max}");
+            Ok(n)
+        };
+        let time = |key: &str, default: &str| {
+            chrono::NaiveTime::parse_from_str(&self.get(key, default), "%H:%M")
+                .with_context(|| format!("Periksa {key}"))
+        };
+        let channel = self.get("HRIS_PG_CHANNEL", "hris_attendance");
+        anyhow::ensure!(
+            (1..=63).contains(&channel.len())
+                && channel
+                    .bytes()
+                    .enumerate()
+                    .all(|(i, c)| c.is_ascii_lowercase()
+                        || c == b'_'
+                        || (i > 0 && c.is_ascii_digit())),
+            "HRIS_PG_CHANNEL tidak valid"
+        );
+        Ok(Settings {
+            trigger: match self.get("HRIS_SYNC_MODE", "polling").as_str() {
+                "trigger" => true,
+                "polling" => false,
+                _ => anyhow::bail!("HRIS_SYNC_MODE harus trigger atau polling"),
+            },
+            channel,
+            batch: number("HRIS_QUEUE_BATCH_SIZE", 500, 1, 500)? as i64,
+            debounce: number("HRIS_QUEUE_DEBOUNCE_MS", 100, 0, 100)?,
+            recovery: number("HRIS_QUEUE_RECOVERY_SECONDS", 30, 1, 300)?,
+            lease: number("HRIS_QUEUE_LEASE_SECONDS", 120, 60, 3600)? as i32,
+            retention: number("HRIS_QUEUE_RETENTION_DAYS", 30, 1, 3650)? as i32,
+            reconcile: number("HRIS_RECONCILE_SECONDS", 300, 10, 86400)?,
+            lookback: number("HRIS_DAILY_LOOKBACK_MINUTES", 15, 1, 1440)? as i64,
+            poll: number("HRIS_DAILY_POLL_MS", 1000, 250, 60000)?,
+            monthly: time("HRIS_MONTHLY_SCHEDULE", "22:00")?,
+            previous: time("HRIS_PREVIOUS_MONTH_SCHEDULE", "00:15")?,
+            retry: match self.get("HRIS_AUTO_RETRY", "YES").as_str() {
+                "YES" => true,
+                "NO" => false,
+                _ => anyhow::bail!("HRIS_AUTO_RETRY harus YES atau NO"),
+            },
+            retry_max: number("HRIS_RETRY_MAX_SECONDS", 30, 1, 3600)? as i32,
+        })
+    }
+}

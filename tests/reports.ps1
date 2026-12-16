@@ -2,7 +2,8 @@
 param([string]$Legacy=(Split-Path (Split-Path $PSScriptRoot -Parent) -Parent))
 $ErrorActionPreference='Stop'
 function Confirm-Report([string]$Name,[string]$Sql,[string]$Site){
-    $template=Get-Content -LiteralPath (Join-Path $PSScriptRoot "..\sql\$Name.sql") -Raw
+    $folder = if ($Name -in 'monthly','daily') { 'baseline' } else { '..\sql' }
+    $template=Get-Content -LiteralPath (Join-Path $PSScriptRoot "$folder\$Name.sql") -Raw
     $orig=$Sql.Replace("'{tglawal}'",':tglawal').Replace("'{tglakhir}'",':tglakhir').Replace("'{periode}'",':periode').Replace("'{iddata}'",':site')
     if($Site){$orig=$orig.Replace("'$Site'",':site')}
     # Normalize only the deliberate changes in the Rust templates.

@@ -83,6 +83,8 @@ pub struct Mark {
     pub checked: i64,
     #[serde(default)]
     pub keys: std::collections::HashSet<String>,
+    #[serde(default)]
+    pub window: Option<std::collections::HashMap<String, chrono::NaiveDateTime>>,
 }
 impl Mark {
     pub fn can_skip(&self, day: NaiveDate, count: i64, now: i64) -> bool {
@@ -101,6 +103,8 @@ pub struct Pending {
     pub plan: Plan,
     pub route: String,
     pub mark: Option<Mark>,
+    #[serde(default)]
+    pub affected: Option<Vec<String>>,
     pub stage: Stage,
 }
 #[derive(Default)]
@@ -127,6 +131,13 @@ impl Store {
                 "CREATE TABLE IF NOT EXISTS position(
                     plan TEXT NOT NULL, route TEXT NOT NULL, mark TEXT, success TEXT,
                     PRIMARY KEY(plan,route)
+                );
+                CREATE TABLE IF NOT EXISTS queue_progress(
+                    stream TEXT NOT NULL, event_id INTEGER NOT NULL, route TEXT NOT NULL,
+                    oracle_committed INTEGER NOT NULL, PRIMARY KEY(stream,event_id)
+                );
+                CREATE TABLE IF NOT EXISTS schedule(
+                    task TEXT PRIMARY KEY, day TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS pending(
                     dest TEXT PRIMARY KEY, plan TEXT NOT NULL, work TEXT NOT NULL
@@ -165,6 +176,89 @@ impl Store {
                 }
             }
             Ok(status)
+        })
+    }
+    pub fn scheduled(&mut self, key: &str, day: NaiveDate, complete: bool) -> Result<bool> {
+        self.rt.block_on(async {
+            if complete {
+                sqlx::query("INSERT OR REPLACE INTO schedule VALUES (?,?)")
+                    .bind(key)
+                    .bind(day)
+                    .execute(&mut self.db)
+                    .await?;
+                return Ok(true);
+            }
+            Ok(
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM schedule WHERE task=? AND day=?",
+                )
+                .bind(key)
+                .bind(day)
+                .fetch_one(&mut self.db)
+                .await?
+                    != 0,
+            )
+        })
+    }
+    // Each event can be reclaimed in a different batch after a crash. Never
+    // rely on the previous token or on getting the same batch boundaries.
+    pub fn queue_resume(
+        &mut self,
+        stream: &str,
+        route: &str,
+        ids: &[i64],
+    ) -> Result<std::collections::HashSet<i64>> {
+        self.rt.block_on(async {
+            let mut tx = self.db.begin().await?;
+            let mut builder = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT OR IGNORE INTO queue_progress(stream,event_id,route,oracle_committed) ",
+            );
+            builder.push_values(ids, |mut b, id| {
+                b.push_bind(stream).push_bind(id).push_bind(route).push("0");
+            });
+            builder.build().execute(&mut *tx).await?;
+            let mut q = sqlx::QueryBuilder::new(
+                "SELECT event_id,route,oracle_committed FROM queue_progress WHERE stream=",
+            );
+            q.push_bind(stream).push(" AND event_id IN (");
+            let mut list = q.separated(",");
+            for id in ids {
+                list.push_bind(id);
+            }
+            q.push(")");
+            let rows = q
+                .build_query_as::<(i64, String, bool)>()
+                .fetch_all(&mut *tx)
+                .await?;
+            ensure!(
+                rows.len() == ids.len() && rows.iter().all(|(_, r, _)| r == route),
+                "Tujuan pemulihan antrean berbeda"
+            );
+            tx.commit().await?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|(id, _, committed)| committed.then_some(id))
+                .collect())
+        })
+    }
+    pub fn queue_checkpoint(&mut self, stream: &str, ids: &[i64], done: bool) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.rt.block_on(async {
+            let mut q = sqlx::QueryBuilder::new(if done {
+                "DELETE FROM queue_progress WHERE stream="
+            } else {
+                "UPDATE queue_progress SET oracle_committed=1 WHERE stream="
+            });
+            q.push_bind(stream).push(" AND event_id IN (");
+            let mut list = q.separated(",");
+            for id in ids {
+                list.push_bind(id);
+            }
+            q.push(")");
+            q.build().execute(&mut self.db).await?;
+            Ok(())
         })
     }
     pub fn mark(&mut self, p: &Plan, route: &str) -> Result<Option<Mark>> {

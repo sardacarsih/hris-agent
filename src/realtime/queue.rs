@@ -1,0 +1,272 @@
+use super::*;
+use chrono::{DateTime, NaiveDateTime, Utc};
+use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::task::JoinHandle;
+
+#[derive(Clone)]
+pub(super) struct Queue {
+    pub pool: PgPool,
+    pub stream: String,
+    pub settings: Settings,
+}
+#[derive(Clone, Debug)]
+pub(super) struct Event {
+    pub id: i64,
+    pub punch: Punch,
+    pub retries: i32,
+    pub created: DateTime<Utc>,
+    pub correction: bool,
+}
+pub(super) struct Claim {
+    pub token: String,
+    pub events: Vec<Event>,
+}
+pub(super) struct Lease {
+    handle: JoinHandle<()>,
+    lost: Arc<AtomicBool>,
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+impl Lease {
+    pub fn check(&self) -> Result<()> {
+        ensure!(
+            !self.handle.is_finished() && !self.lost.load(Ordering::Acquire),
+            "Ulangi klaim antrean"
+        );
+        Ok(())
+    }
+}
+pub(super) fn backoff(retries: i32, max: i32) -> i32 {
+    match retries {
+        0 => 1,
+        1 => 2,
+        2 => 5,
+        3 => 10,
+        _ => 30,
+    }
+    .min(max)
+}
+impl Queue {
+    pub fn open(cfg: &Config) -> Result<Self> {
+        let settings = cfg.settings()?;
+        ensure!(settings.trigger, "Mode trigger tidak aktif");
+        let url = cfg.database("HRIS_POSTGRES", Mode::Daily)?;
+        db::timed(async {
+            let pool=PgPoolOptions::new().max_connections(4).acquire_timeout(Duration::from_secs(8))
+             .after_connect(|c,_|Box::pin(async move {
+                sqlx::query("SELECT set_config('TimeZone','Asia/Jakarta',false),set_config('statement_timeout','15s',false),set_config('lock_timeout','3s',false)").execute(c).await?;
+                Ok(())
+             })).connect(&url).await?;
+            let (stream, channel): (String, String) =
+                sqlx::query_as(include_str!("../../sql/outbox_check.sql"))
+                    .fetch_one(&pool)
+                    .await?;
+            ensure!(
+                settings.channel == channel,
+                "Channel PostgreSQL tidak sesuai"
+            );
+            Ok(Self {
+                pool,
+                stream,
+                settings,
+            })
+        })
+    }
+    pub fn verify(&self) -> Result<()> {
+        let (stream, channel): (String, String) = db::timed(async {
+            Ok(sqlx::query_as(include_str!("../../sql/outbox_check.sql"))
+                .fetch_one(&self.pool)
+                .await?)
+        })?;
+        ensure!(
+            stream == self.stream && channel == self.settings.channel,
+            "Sumber antrean berubah"
+        );
+        Ok(())
+    }
+    pub fn claim(&self) -> Result<Claim> {
+        db::timed(async {
+            let mut tx = self.pool.begin().await?;
+            // Serialize selection across agents, never hold this lock across Oracle/MySQL.
+            sqlx::query("SELECT pg_advisory_xact_lock(721637801,1)")
+                .execute(&mut *tx)
+                .await?;
+            let token:String=sqlx::query_scalar("SELECT gen_random_uuid()::text FROM hris_agent.source WHERE stream_id=$1::text::uuid")
+                .bind(&self.stream).fetch_one(&mut *tx).await?;
+            sqlx::query(
+                "UPDATE hris_agent.attendance_outbox SET status='RETRY',available_at=now(),
+                claim_token=NULL,claimed_at=NULL,error_code='EXPIRED'
+                WHERE status='PROCESSING' AND claimed_at<=now()-make_interval(secs=>$1::int)",
+            )
+            .bind(self.settings.lease)
+            .execute(&mut *tx)
+            .await?;
+            let rows = sqlx::query(include_str!("../../sql/outbox_claim.sql"))
+                .bind(self.settings.batch)
+                .bind(&token)
+                .fetch_all(&mut *tx)
+                .await?;
+            let mut events = Vec::with_capacity(rows.len());
+            for r in rows {
+                events.push(Event {
+                    id: r.try_get(0)?,
+                    punch: Punch {
+                        id: r.try_get(1)?,
+                        at: r.try_get::<NaiveDateTime, _>(2)?,
+                        device: r.try_get(3)?,
+                        name: String::new(),
+                        code: String::new(),
+                    },
+                    retries: r.try_get(4)?,
+                    created: r.try_get(5)?,
+                    correction: r.try_get(6)?,
+                });
+            }
+            tx.commit().await?;
+            Ok(Claim { token, events })
+        })
+    }
+    pub fn heartbeat(&self, token: &str) -> Result<Lease> {
+        let lost = Arc::new(AtomicBool::new(false));
+        let failed = lost.clone();
+        let queue = self.clone();
+        let key = token.to_owned();
+        let handle = db::io()?.spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                if !matches!(queue.renew(&key).await,Ok(n) if n>0) {
+                    failed.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        });
+        Ok(Lease { handle, lost })
+    }
+    async fn renew(&self, token: &str) -> Result<u64> {
+        Ok(sqlx::query("UPDATE hris_agent.attendance_outbox SET claimed_at=clock_timestamp()
+          WHERE status='PROCESSING' AND claim_token=$1::text::uuid AND claimed_at>now()-make_interval(secs=>$2::int)")
+          .bind(token).bind(self.settings.lease).execute(&self.pool).await?.rows_affected())
+    }
+    pub fn owns(&self, token: &str, ids: &[i64]) -> Result<()> {
+        db::timed(self.owns_async(token, ids))
+    }
+    pub async fn owns_async(&self, token: &str, ids: &[i64]) -> Result<()> {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM hris_agent.attendance_outbox o
+            WHERE status='PROCESSING' AND claim_token=$1::text::uuid AND event_id=ANY($2)
+              AND claimed_at>now()-make_interval(secs=>$3::int)
+              AND NOT EXISTS (SELECT 1 FROM hris_agent.attendance_outbox x
+                WHERE x.operation<>'INSERT' AND x.status='FAILED'
+                AND ((x.old_userid=o.userid AND x.old_checktime::date=o.event_day)
+                     OR (x.userid=o.userid AND x.event_day=o.event_day)))",
+        )
+        .bind(token)
+        .bind(ids)
+        .bind(self.settings.lease)
+        .fetch_one(&self.pool)
+        .await?;
+        ensure!(n == ids.len() as i64, "Klaim kedaluwarsa");
+        Ok(())
+    }
+    pub fn finish(
+        &self,
+        token: &str,
+        ids: &[i64],
+        state: &str,
+        code: &str,
+        delay: i32,
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        db::timed(async {
+            let mut tx = self.pool.begin().await?;
+            let updated=sqlx::query("UPDATE hris_agent.attendance_outbox SET status=$3,
+                retry_count=retry_count+CASE WHEN $3='RETRY' THEN 1 ELSE 0 END,
+                available_at=now()+make_interval(secs=>$5::int),claim_token=NULL,claimed_at=NULL,
+                processed_at=CASE WHEN $3='DONE' THEN clock_timestamp() END,
+                outcome=CASE WHEN $3='DONE' THEN $4::text END,error_code=CASE WHEN $3<>'DONE' THEN $4::text END
+              WHERE event_id=ANY($1) AND status='PROCESSING' AND claim_token=$2::text::uuid
+                AND claimed_at>now()-make_interval(secs=>$6::int)")
+               .bind(ids).bind(token).bind(state).bind(code).bind(delay).bind(self.settings.lease)
+               .execute(&mut *tx).await?.rows_affected();
+            ensure!(updated == ids.len() as u64, "ACK ditolak, klaim berubah");
+            tx.commit().await?;
+            Ok(())
+        })
+    }
+    pub fn retry(&self, token: &str, events: &[Event], code: &str) -> Result<()> {
+        let mut groups = BTreeMap::<i32, Vec<i64>>::new();
+        for e in events {
+            let delay = backoff(e.retries, self.settings.retry_max);
+            groups.entry(delay).or_default().push(e.id);
+        }
+        for (delay, ids) in groups {
+            self.finish(
+                token,
+                &ids,
+                if self.settings.retry {
+                    "RETRY"
+                } else {
+                    "FAILED"
+                },
+                code,
+                delay,
+            )?;
+        }
+        Ok(())
+    }
+    pub fn month_clear(&self, plan: &Plan) -> Result<bool> {
+        self.verify()?;
+        db::timed(async {
+            Ok(sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM hris_agent.attendance_outbox
+                WHERE status<>'DONE' AND (event_day BETWEEN $1 AND $2 OR old_checktime::date BETWEEN $1 AND $2))")
+                .bind(plan.start).bind(plan.end).fetch_one(&self.pool).await?)
+        })
+    }
+    pub fn reconcile(&self) -> Result<u64> {
+        self.verify()?;
+        db::timed(async {
+            Ok(sqlx::query(include_str!("../../sql/outbox_reconcile.sql"))
+                .execute(&self.pool)
+                .await?
+                .rows_affected())
+        })
+    }
+    pub fn cleanup(&self) -> Result<u64> {
+        db::timed(async {
+            Ok(sqlx::query(
+                "DELETE FROM hris_agent.attendance_outbox
+            WHERE status='DONE' AND processed_at<now()-make_interval(days=>$1::int)",
+            )
+            .bind(self.settings.retention)
+            .execute(&self.pool)
+            .await?
+            .rows_affected())
+        })
+    }
+    pub async fn stats(&self) -> Result<Counts> {
+        let r=sqlx::query("SELECT count(*) FILTER(WHERE status='PENDING'),
+                count(*) FILTER(WHERE status='PROCESSING'),count(*) FILTER(WHERE status='RETRY'),
+                count(*) FILTER(WHERE status='FAILED'),
+                (SELECT count(*) FROM hris_agent.attendance_outbox WHERE status='DONE' AND processed_at>=current_date),
+                COALESCE(extract(epoch from now()-min(created_at) FILTER(WHERE status<>'FAILED'))::bigint,0),
+                (SELECT max(created_at) FROM hris_agent.attendance_outbox),
+                min(available_at) FILTER(WHERE status='RETRY')
+                FROM hris_agent.attendance_outbox WHERE status<>'DONE'").fetch_one(&self.pool).await?;
+        Ok(Counts {
+            pending: r.try_get(0)?,
+            processing: r.try_get(1)?,
+            retry: r.try_get(2)?,
+            failed: r.try_get(3)?,
+            done: r.try_get(4)?,
+            age: r.try_get(5)?,
+            last: r.try_get(6)?,
+            next: r.try_get(7)?,
+        })
+    }
+}

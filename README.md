@@ -59,8 +59,8 @@ flowchart LR
 
 | Mode | Interval | Rentang sumber | Hasil |
 |---|---:|---|---|
-| Kanpus harian | 10 detik | Hari ini | Rekap MySQL untuk karyawan dengan jam masuk |
-| Kanpus bulanan | 10 detik | Bulan berjalan | Penggantian rekap bulanan KANPUS di MySQL |
+| Kanpus harian | Trigger atau polling 1 detik | Tanggal event atau hari ini saat polling | Rekap MySQL untuk ID terdampak |
+| Kanpus bulanan | 22.00 WIB dan tanggal 1 pukul 00.15 WIB | Bulan berjalan dan bulan sebelumnya | Penggantian rekap bulanan KANPUS di MySQL |
 | Kebun | 30 detik | Hari ini dan empat hari sebelumnya | Ekspor DAT, impor Oracle, lalu kirim rekap unit ke API |
 | Kirim dari klien | 5 menit | Hari ini dan kemarin | Unggah `lognewclient.dat` melalui kolom multipart `file` |
 | Terima di server | 90 detik | Isi berkas masuk KSKPKS | Abaikan kode verifikasi `0`, impor Oracle, lalu kirim rekap ke API |
@@ -106,9 +106,21 @@ Pengiriman memerlukan HTTP 2xx dan indikator keberhasilan yang dikenali. JSON se
 
 Setelah memeriksa koneksi staging, ubah `HRIS_LIVE=YES` dan buka ulang aplikasi. Pilih **Sinkron sekali** untuk membaca seluruh rentang sumber. Konfirmasikan mode, unit, dan periode sebelum melanjutkan.
 
-- **Mulai otomatis** langsung memeriksa perubahan sejak posisi tersimpan. **Hentikan** membiarkan pekerjaan aktif selesai dan membatalkan pemeriksaan berikutnya.
-- **Kanpus harian** membaca ulang hari ini agar catatan yang datang terlambat tetap terdeteksi. **Kanpus bulanan** dan **Kebun** memeriksa isi ketika jumlah berubah atau setiap lima menit. Klien dan server membaca isi sumber setiap siklus.
+- **Mulai otomatis** mengaktifkan mode yang dipilih. Aktifkan harian dan bulanan secara terpisah. **Hentikan** membiarkan pekerjaan aktif selesai dan membatalkan pemeriksaan berikutnya.
+- **Kanpus harian** pada contoh baru memakai `HRIS_SYNC_MODE=trigger`. DBA memasang outbox terlebih dahulu. Jalankan **Tes sumber** dalam mode baca untuk memeriksa pemasangan. Baca [panduan trigger, pemulihan dan rollback](docs/outbox.md).
+- Konfigurasi tanpa `HRIS_SYNC_MODE` memilih `polling`. Pemeriksaan harian membaca jendela 15 menit dan merekonsiliasi hari ini setiap lima menit. **Kebun** memeriksa isi saat jumlah berubah atau tiap lima menit. Klien dan server membaca isi sumber setiap siklus.
+- **Kanpus bulanan** memeriksa jadwal per 30 detik ketika pemantauan bulanan aktif. Tanggal 1 mencakup periode bulan sebelumnya. Saat mode trigger aktif, selesaikan antrean dan koreksi periode terkait terlebih dahulu.
 - **Impor ke Oracle saja** menyimpan catatan mentah. **Kirim rekap saja** menerbitkan hasil Oracle tanpa membaca ulang sumber. **Reset penghitung** menerima posisi sumber saat ini tanpa mengimpor data.
+
+### Kinerja Kanpus
+
+Dalam mode trigger, notifikasi PostgreSQL membangunkan worker Rust. Worker mengambil maksimal 500 event per klaim dan menyimpan kemajuan commit Oracle per event di SQLite. Hanya rekap yang berubah ditulis ke MySQL. Jika koneksi terputus, Agent memeriksa kembali antrean setelah tersambung. Operator meninjau perubahan dan penghapusan sumber serta kegagalan permanen berstatus `FAILED`.
+
+Dalam mode polling, saat ada catatan baru di jendela harian, aplikasi memeriksa jumlah sumber dan membatasi rekap Oracle ke ID terdampak. Jika jumlah berbeda dari perkiraan, aplikasi membaca ulang seluruh hari. SQLite menyimpan cakupan ID untuk pemulihan. **Sinkron sekali** tetap membaca periode lengkap.
+
+Oracle dan MySQL menerima maksimal 500 baris per batch. Penggantian bulanan di MySQL memerlukan daftar karyawan aktif dan tanggal lengkap selain Minggu. Aplikasi memeriksa hasil sebelum commit. Kolom `TANGGAL` dapat memakai tipe `DATE` atau teks konsisten `DD-MM-YYYY`.
+
+Lihat [panduan optimasi database](docs/database.md) untuk inventarisasi indeks, EXPLAIN, hasil benchmark lokal, dan cara membaca p50 serta p95.
 
 ### Perlindungan data
 
@@ -116,11 +128,13 @@ Oracle harus menyediakan `HRD_KARYAWAN.IDDATA`. Kanpus dan FBNPAHLAWAN menggunak
 
 Impor Oracle melewati kombinasi ID dan waktu yang sudah ada dengan presisi satu detik. Penghapusan massal Oracle dinonaktifkan. **Biarkan `HRIS_REPLACE_MONTH=NO`** karena nilai `YES` memblokir impor bulanan. Pengaturan ini tidak membatalkan penggantian rekap bulanan di MySQL.
 
-Jika koreksi menghilangkan ID, waktu, atau mesin yang sebelumnya terdeteksi pada Kanpus atau pada hari pemantauan Kebun yang sama, aplikasi memblokir siklus otomatis. Hentikan pemantauan, cocokkan catatan lama di Oracle dengan sumber, lalu jalankan **Sinkron sekali**.
+Pada mode polling, jika koreksi menghilangkan ID, waktu, atau mesin yang sebelumnya terdeteksi pada Kanpus atau pada hari pemantauan Kebun yang sama, aplikasi memblokir siklus otomatis. Hentikan pemantauan, cocokkan catatan lama di Oracle dengan sumber, lalu jalankan **Sinkron sekali**.
 
 Gunakan satu komputer penulis per tujuan. Kunci Windows hanya mencegah dua proses HRIS Agent menulis bersamaan di komputer yang sama.
 
 ## Pemulihan
+
+Untuk **trigger Kanpus**, gunakan status outbox dan [prosedur pemulihan event](docs/outbox.md). Tombol **Pulihkan** di bawah menangani pekerjaan manual, polling, dan mode lain yang memakai tabel SQLite `pending`.
 
 Oracle melakukan commit sebelum publikasi MySQL atau API. Kegagalan publikasi dapat meninggalkan data yang sudah tersimpan di Oracle. Saat muncul **Tertunda**, buka mode dan unit yang ditunjukkan lalu periksa hasil di tujuan sebelum memilih tindakan.
 
@@ -162,9 +176,10 @@ Skrip menghasilkan aplikasi utama x64 dan pembaca Access x86 di `dist\`, beserta
 
 | Lokasi kode | Tanggung jawab |
 |---|---|
+| `src/realtime/`, `tools/outbox/` | Listener, klaim, pemulihan, jadwal Kanpus, dan migrasi PostgreSQL |
 | `src/ui.rs`, `src/scheduler.rs` | Antarmuka, periode, dan jadwal pemantauan |
 | `src/engine.rs`, `src/state.rs` | Urutan sinkronisasi, posisi SQLite, penguncian, dan pemulihan |
-| `src/db.rs`, `sql/` | Koneksi database, transaksi, dan empat templat rekap Oracle |
+| `src/db.rs`, `src/db/`, `sql/` | Koneksi, transaksi, dan templat rekap Oracle. Kanpus harian dan bulanan berbagi `office.sql` |
 | `src/model.rs`, `src/http.rs`, `src/config.rs` | Format DAT, model rekap, kontrak HTTP, dan konfigurasi |
 | `access/` | Pembaca ODBC 32-bit yang dijalankan sebagai proses terpisah |
 
@@ -183,14 +198,14 @@ Untuk menyertakan tes integrasi Access dan PostgreSQL, jalankan build terlebih d
 pwsh -NoProfile -File .\tests\fixtures.ps1
 ```
 
-Skrip membuat MDB dan klaster PostgreSQL sementara, menggunakan HTTP lokal, lalu menghentikan PostgreSQL. Lokasi data uji dicetak pada akhir proses. Skrip opsional `tests/reports.ps1 -Legacy <folder-sumber-VB>` membandingkan templat SQL dengan sumber lama.
+Skrip membuat MDB dan klaster PostgreSQL sementara, menggunakan HTTP lokal, lalu menghentikan PostgreSQL. Lokasi data uji dicetak pada akhir proses. Skrip opsional `tests/reports.ps1 -Legacy <folder-sumber-VB>` membandingkan acuan Kanpus di `tests/baseline/` serta templat Kebun dengan sumber lama. Tes Oracle di bawah membandingkan hasil acuan dengan `sql/office.sql`.
 
 ### Tes staging
 
 Gunakan database uji terisolasi. Siapkan kedua koneksi berikut sebelum menjalankan rangkaian tes.
 
 1. **Oracle** — siapkan skema kosong `HRIS_TRIGGER_TEST` dan jalankan `tests/oracle.sql` sekali di skema tersebut. Atur `HRIS_TEST_ORACLE_DSN` dan `HRIS_TEST_ORACLE_PASSWORD`. Tes memeriksa keempat laporan dan melakukan rollback atas data uji.
-2. **MySQL** — atur `HRIS_TEST_MYSQL` ke URL skema uji yang mengizinkan pembuatan tabel sementara. Tes memeriksa rollback, pengulangan, dan pemisahan unit dengan tabel sementara InnoDB.
+2. **MySQL** — atur `HRIS_TEST_MYSQL` ke URL skema uji yang mengizinkan pembuatan tabel sementara. Tes transaksi memeriksa rollback, pengulangan, dan pemisahan unit dengan tabel sementara InnoDB. Tes `mysql_preflight` juga memerlukan tabel uji InnoDB `hrd_absensi` dengan kolom `TANGGAL` untuk pemeriksaan metadata hanya baca.
 
 ```powershell
 cargo +stable-x86_64-pc-windows-msvc test --locked --release --features staging -- db::staging:: --ignored
@@ -207,7 +222,7 @@ cargo +stable-x86_64-pc-windows-msvc test --locked --release --features staging 
 
 [Windows CI and Release](https://github.com/sardacarsih/hris-agent/actions/workflows/windows.yml) berjalan untuk push ke `main`, pull request ke `main`, tag versi, dan pemicu manual **Run workflow**. Runner Windows memeriksa format dan Clippy, membangun kedua executable, lalu menjalankan tes lokal termasuk Access, PostgreSQL, dan HTTP. Tes Oracle dan MySQL staging memerlukan lingkungan terpisah.
 
-Setelah tes lulus, unduh artefak `hris-agent-windows` dari halaman run selama 14 hari. Isinya berupa ZIP dan berkas checksum SHA-256. Untuk membuat paket yang sama secara lokal, jalankan `pwsh -NoProfile -File .\package.ps1 -Version v1.0.0` setelah build.
+Setelah tes lulus, unduh artefak `hris-agent-windows` dari halaman run selama 14 hari. Isinya berupa ZIP dan berkas checksum SHA-256. Untuk membuat paket yang sama secara lokal, jalankan `pwsh -NoProfile -File .\package.ps1 -Version v1.1.0` setelah build.
 
 ### Menerbitkan versi
 
@@ -216,18 +231,18 @@ Hanya push **tag versi baru** yang menerbitkan GitHub Release. Pilih commit yang
 ```powershell
 git switch main
 git pull --ff-only origin main
-git tag -a v1.0.0 -m "HRIS Agent v1.0.0"
-git push origin refs/tags/v1.0.0
+git tag -a v1.1.0 -m "HRIS Agent v1.1.0"
+git push origin refs/tags/v1.1.0
 ```
 
-Tag seperti `v1.0.0` atau `1.0.0` menghasilkan rilis stabil. Tag seperti `v1.1.0-rc.1` menghasilkan prarilis. Workflow memeriksa ulang commit dan checksum sebelum mengunggah ZIP serta berkas `.sha256`. Perbaikan untuk rilis yang sudah terbit menggunakan tag versi baru.
+Tag seperti `v1.1.0` atau `1.1.0` menghasilkan rilis stabil. Tag seperti `v1.2.0-rc.1` menghasilkan prarilis. Workflow memeriksa ulang commit dan checksum sebelum mengunggah ZIP serta berkas `.sha256`. Perbaikan untuk rilis yang sudah terbit menggunakan tag versi baru.
 
 ### Memeriksa unduhan
 
 Unduh ZIP dan berkas `.sha256` dari rilis yang sama ke satu folder. Jalankan perintah berikut dengan nama ZIP yang sesuai sebelum mengekstrak paket.
 
 ```powershell
-$zip = 'hris-agent-v1.0.0-windows-x64.zip'
+$zip = 'hris-agent-v1.1.0-windows-x64.zip'
 $expected = (Get-Content -LiteralPath "$zip.sha256" -Raw).Split(' ')[0]
 if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {
     throw 'Checksum berbeda. Unduh ulang paket sebelum menjalankannya.'

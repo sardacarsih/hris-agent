@@ -148,8 +148,20 @@ fn woowtime_fixture() -> Result<()> {
     assert_eq!(data.len(), 2);
     assert_eq!(data[0].id, "17");
     assert_eq!(data[1].device, "B");
+    assert_eq!(
+        db::office_from(&cfg, &plan, today.and_hms_opt(7, 15, 0).unwrap())?,
+        data[1..]
+    );
+    assert!(db::office_from(&cfg, &plan, today.and_hms_opt(7, 15, 1).unwrap())?.is_empty());
     let monthly = db::office(&cfg, &Plan::month(Mode::Monthly, "", today))?;
     assert_eq!(monthly.len(), 3);
+    let tied = db::office(&cfg, &Plan::month(Mode::Daily, "", "2001-01-01".parse()?))?;
+    assert_eq!(
+        tied.iter()
+            .map(|p| (&*p.id, &*p.device))
+            .collect::<Vec<_>>(),
+        [("31", "A"), ("31", "B"), ("32", "")]
+    );
     Ok(())
 }
 
@@ -290,9 +302,11 @@ fn restart_and_delivery_failure() -> Result<()> {
     let p = Plan::month(Mode::Client, "", date());
     let route = state::route(&cfg, &p)?;
     let work = Pending {
+        affected: None,
         plan: p.clone(),
         route: route.clone(),
         mark: Some(Mark {
+            window: None,
             day: date(),
             count: 1,
             digest: "source".into(),
@@ -348,6 +362,7 @@ fn recovery_phases_and_lock() -> Result<()> {
         .unwrap();
     assert!(format!("{failure:#}").contains("dinonaktifkan"));
     let mut pending = Pending {
+        affected: None,
         plan: plan.clone(),
         route: state::route(&cfg, &plan)?,
         mark: None,
@@ -368,6 +383,7 @@ fn recovery_phases_and_lock() -> Result<()> {
 #[test]
 fn reconciliation_window() {
     let mark = Mark {
+        window: None,
         day: date(),
         count: 5,
         digest: "test".into(),
@@ -396,5 +412,69 @@ fn log_rotation() -> Result<()> {
     }
     assert!(dir.path().join("sync.log.3").exists());
     assert!(!dir.path().join("sync.log.4").exists());
+    Ok(())
+}
+#[test]
+fn pending_scope_survives_restart_and_legacy_entries() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let plan = Plan::month(Mode::Daily, "", date());
+    let ids = vec!["001".to_string(), "002".to_string()];
+    let mut pending = Pending {
+        plan: plan.clone(),
+        route: "fixture".into(),
+        mark: None,
+        affected: Some(ids.clone()),
+        stage: Stage::Prepared(vec![]),
+    };
+    for stage in [Stage::Prepared(vec![]), Stage::Publish] {
+        pending.stage = stage;
+        Store::open(dir.path())?.save(&pending)?;
+        let read = Store::open(dir.path())?.pending(&plan)?.unwrap();
+        assert_eq!(read.affected.as_ref(), Some(&ids));
+    }
+    let mut legacy = serde_json::to_value(&pending)?;
+    legacy.as_object_mut().unwrap().remove("affected");
+    assert!(
+        serde_json::from_value::<Pending>(legacy)?
+            .affected
+            .is_none()
+    );
+    Ok(())
+}
+#[test]
+#[ignore = "requires tests/fixtures.ps1"]
+fn daily_poll_after_restart() -> Result<()> {
+    let _guard = WRITER_TEST.lock().unwrap();
+    let url = std::env::var("HRIS_FIXTURE_POSTGRES")?;
+    assert!(url.contains("@127.0.0.1:"));
+    let dir = tempfile::tempdir()?;
+    let cfg = Config::fixture(&[
+        ("HRIS_LIVE", "YES"),
+        ("TEST_STATE", dir.path().to_str().unwrap()),
+        ("HRIS_POSTGRES", &url),
+        ("HRIS_ORACLE_DSN", "fixture"),
+        ("HRIS_ORACLE_USER", "test"),
+        ("HRIS_MYSQL", "mysql://127.0.0.1:1/fixture"),
+    ]);
+    let plan = Plan::today(Mode::Daily, "");
+    let route = state::route(&cfg, &plan)?;
+    engine::execute(cfg.clone(), &plan, Job::Reset, &|_| {})?;
+    let previous = Store::open(dir.path())?.mark(&plan, &route)?.unwrap();
+    assert_eq!(previous.count, 2);
+    let out = engine::execute(cfg.clone(), &plan, Job::Poll, &|_| {})?;
+    assert_eq!(out.message, "Belum ada perubahan");
+    let log = fs::read_to_string(dir.path().join("sync.log"))?;
+    assert!(log.contains(r#""stage":"window""#));
+    assert!(!log.contains("fixture") && !log.contains("postgresql://"));
+    let mut expired = previous;
+    expired.checked = 0;
+    expired.keys.insert("missing".into());
+    Store::open(dir.path())?.finish(&plan, &route, Some(&expired), false)?;
+    let failure = engine::execute(cfg, &plan, Job::Poll, &|_| {})
+        .err()
+        .unwrap();
+    assert!(format!("{failure:#}").contains("dihapus"));
+    let saved = Store::open(dir.path())?.mark(&plan, &route)?.unwrap();
+    assert_eq!(saved.checked, 0);
     Ok(())
 }
