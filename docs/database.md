@@ -62,6 +62,39 @@ Jalankan skrip berikut secara terpisah pada staging yang mewakili volume sebenar
 
 Jika statistik eksekusi Oracle belum dikumpulkan, uji SELECT di staging dengan hint `GATHER_PLAN_STATISTICS`. Skrip Oracle tidak menulis PLAN_TABLE. Tinjau biaya pemeriksaan duplikasi sebelum menjalankannya pada tabel besar. Pertimbangkan indeks ABSENID atau NOABSEN bersama IDDATA setelah memastikan jenis predikat cocok. Jangan membuat kunci unik sebelum memeriksa data historis dan aturan bisnis.
 
+## Indeks produksi
+
+EXPLAIN pada produksi 16-12-2026 dengan akun Agent:
+- **Oracle.** `HRD_FINGER` (469 ribu baris), `HRD_KARYAWAN` dan `HRD_IZIN` tidak memiliki indeks. Pemeriksaan `NOT EXISTS` sebelum insert memindai seluruh `HRD_FINGER` untuk setiap punch: sekitar 3.000 blok, 0,06 detik.
+- **MySQL.** `hrd_absensi` (1,08 juta baris, `TANGGAL` teks) tidak memiliki indeks maupun kunci unik. SELECT pembanding dan DELETE harian memindai seluruh tabel, sekitar 2 detik per perintah. Pada REPEATABLE-READ, DELETE tanpa indeks juga mengunci baris semua unit sampai commit.
+
+Skrip di `tools/index/` menambah satu indeks per database tanpa mengubah data. Masing-masing berisi pemeriksaan awal, pembuatan online dengan batas tunggu kunci 10 detik, dan verifikasi EXPLAIN. Jalankan setelah persetujuan DBA, di luar jam sibuk absensi, dengan pemilik tabel.
+
+```powershell
+sqlplus <pemilik>@//<host>:1521/<service> @tools/index/oracle.sql
+mysql -h <host> -u <pengguna> -p <schema> < tools/index/mysql.sql
+```
+
+| Database | Indeks | Rollback |
+|---|---|---|
+| Oracle | `HRD_FINGER_IDK_ABS_IX (IDKARYAWAN, ABSENSI)`, `ONLINE` | `tools/index/oracle_rollback.sql` |
+| MySQL | `idx_hrd_absensi_unit_tanggal_id (IDDATA, TANGGAL, ABSENID)`, `INPLACE`, `LOCK=NONE` | `tools/index/mysql_rollback.sql` |
+
+Kedua indeks dipasang di produksi pada 16-12-2026 sekitar pukul 20.05 WIB. Hasil di bawah memakai akun Agent, ID contoh dengan 11 punch, dan tanggal 16-12-2026:
+
+| Perintah Agent | Sebelum | Sesudah |
+|---|---|---|
+| Oracle: cek `NOT EXISTS` sebelum insert `HRD_FINGER` | Full scan, 2.987 blok, 0,06–0,09 dtk | Index range scan, 3 blok, < 0,01 dtk |
+| Oracle: biaya plan `INSERT … NOT EXISTS` | 851 | 5 |
+| Oracle: rekap harian `office.sql` untuk 1 ID | 3.417 blok, 0,04 dtk | 327 blok, 0,01 dtk |
+| Oracle: validasi ID `HRD_KARYAWAN` | 121 blok | Tidak berubah (tanpa indeks, 902 baris) |
+| Oracle: rekap bulanan KANPUS (4.023 baris) | Tidak diukur | Full scan `HRD_FINGER` tetap dipilih, 3.563 blok, 0,40 dtk |
+| MySQL: SELECT pembanding 13 kolom | `ALL`, 1,08 juta baris, ~2,07 dtk | `ref`, 1 baris, 0,18 ms |
+| MySQL: DELETE harian per ID | `ALL`, 1,07 juta baris | `range`, 1 baris |
+| MySQL: DELETE rekap bulanan KANPUS | `ALL`, 1,07 juta baris | `range`, ~596 baris per tanggal |
+
+Indeks MySQL sengaja tidak unik. Kunci unik atas tiga kolom identitas akan membuat Agent beralih ke upsert, tetapi dapat menggagalkan penulis lain ke `hrd_absensi`. Selain itu, saat pemeriksaan terdapat 50.817 kelompok duplikat (129.183 baris) di semua unit. Duplikat KANPUS ada sampai 30-11-2026. Publikasi harian untuk tanggal yang memiliki duplikat ditolak dengan pesan `Duplikasi rekap MySQL`, termasuk INSERT terlambat untuk tanggal tersebut. Bersihkan duplikat dan tinjau semua penulis sebelum mempertimbangkan kunci unik.
+
 ## Pemantauan
 
 ```powershell
