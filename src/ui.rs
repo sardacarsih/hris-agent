@@ -56,7 +56,7 @@ pub struct App {
 fn panel() -> Frame {
     Frame::new()
         .fill(WHITE)
-        .stroke(Stroke::new(1., RULE))
+        .stroke(Stroke::new(1.0_f32, RULE))
         .corner_radius(9)
         .inner_margin(16)
 }
@@ -69,7 +69,7 @@ fn button(ui: &mut Ui, text: &str, primary: bool) -> bool {
             .min_size(vec2(0., 34.))
             .fill(if primary { TEAL } else { WHITE })
             .corner_radius(6)
-            .stroke(Stroke::new(1., if primary { TEAL } else { RULE })),
+            .stroke(Stroke::new(1.0_f32, if primary { TEAL } else { RULE })),
     )
     .clicked()
 }

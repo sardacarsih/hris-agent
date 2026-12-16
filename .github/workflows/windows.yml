@@ -109,7 +109,8 @@ jobs:
           tag="$GITHUB_REF_NAME"
           zip="hris-agent-$tag-windows-x64.zip"
           test "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" = "$COMMIT"
-          test "$(sha256sum "$zip")" = "$(cat "$zip.sha256")"
+          test -s "$zip"
+          sha256sum --check --strict "$zip.sha256"
           flags=()
           if [[ "${tag%%+*}" == *-* ]]; then
             flags+=(--prerelease --latest=false)
