@@ -2,8 +2,18 @@
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot -Parent
 Set-Location $root
-$target=if($env:CARGO_TARGET_DIR){$env:CARGO_TARGET_DIR}else{Join-Path $root 'target'}
+# Cargo's test executable directory varies between toolchain versions.
+$messages = cargo +stable-x86_64-pc-windows-msvc test --release --locked --no-run --message-format=json
+if ($LASTEXITCODE) { throw 'Test build failed' }
+$binaries = @($messages | ConvertFrom-Json | Where-Object {
+    $_.reason -eq 'compiler-artifact' -and $_.profile.test -and
+    $_.target.name -eq 'hristrigger' -and $_.executable
+} | Select-Object -ExpandProperty executable)
+if ($binaries.Count -ne 1) { throw 'Expected one HRIS test executable from Cargo' }
 $dir=New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('hris-'+[guid]::NewGuid().ToString('N')))
+$testExe = Join-Path $dir 'hris-tests.exe'
+Copy-Item -LiteralPath $binaries[0] -Destination $testExe
+Copy-Item -LiteralPath (Join-Path $root 'dist\hris-access.exe') -Destination $dir.FullName
 $env:HRIS_FIXTURE='1'
 $env:HRIS_MDB=Join-Path $dir 'demo.mdb'
 & "$env:SystemRoot\SysWOW64\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -File "$PSScriptRoot\access.ps1"
@@ -28,10 +38,13 @@ INSERT INTO checkinout VALUES (17,CURRENT_DATE + time '06:45','A'), (18,CURRENT_
     psql -X -h 127.0.0.1 -p $port -U demo -d postgres -v ON_ERROR_STOP=1 -c $sql
     if($LASTEXITCODE){throw 'fixture setup failed'}
     $env:HRIS_FIXTURE_POSTGRES="postgresql://demo:$env:PGPASSWORD@127.0.0.1:$port/postgres"
-    New-Item -ItemType Directory -Force -Path "$target\release\deps" | Out-Null
-    Copy-Item "$target\i686-pc-windows-msvc\release\hris-access.exe" "$target\release\deps\hris-access.exe"
-    cargo +stable-x86_64-pc-windows-msvc test --release --locked -- --include-ignored
-    if($LASTEXITCODE){throw 'Tests failed'}
+    # The desktop executable uses the Windows GUI subsystem. Wait before stopping PostgreSQL.
+    $stdout = Join-Path $dir 'test-output.txt'
+    $stderr = Join-Path $dir 'test-errors.txt'
+    $suite = Start-Process -FilePath $testExe -ArgumentList '--include-ignored' -WindowStyle Hidden `
+        -Wait -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    Get-Content -LiteralPath $stdout, $stderr
+    if ($suite.ExitCode -ne 0) { throw "Tests failed with exit code $($suite.ExitCode)" }
 }finally{
     pg_ctl -D $cluster -m fast -w stop
     $env:PGPASSWORD=$null
