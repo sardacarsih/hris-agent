@@ -67,6 +67,8 @@ flowchart LR
 
 Layanan unggah eksternal harus menyimpan berkas di lokasi yang dibaca mode **Terima di server**. HRIS Agent tidak menjalankan server HTTP.
 
+Lihat [alur absensi Kanpus](docs/alur-kanpus.md) untuk jalur trigger dari mesin finger sampai aplikasi mobile.
+
 Untuk **Kebun** dan **Terima di server**, nonaktifkan **Bulan ini** jika ingin memilih tanggal rekap dalam satu bulan. Gunakan format `DD-MM-YYYY`. Setiap mode menyimpan pilihan periode sendiri. Rentang pembacaan sumber tetap mengikuti tabel di atas.
 
 ## Konfigurasi

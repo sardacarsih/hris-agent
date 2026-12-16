@@ -1,6 +1,6 @@
 # Kanpus real-time dari Woowtime ke MySQL
 
-Mode ini menggunakan PostgreSQL, Oracle, MySQL InnoDB, serta SQLite lokal. Mulai `1.1.1-rc.1` jalur Woowtime diuji dengan PostgreSQL 9.3.3 dan 18.1. Trigger merekam perubahan dan memanggil `pg_notify` dengan payload kosong. Worker Rust memproses antrean di luar transaksi Woowtime. Go dan Flutter tetap menggunakan kontrak yang sama. Waktu data tersedia di MySQL dan waktu layar diperbarui merupakan dua pengukuran terpisah.
+Mode ini menggunakan PostgreSQL, Oracle, MySQL InnoDB, serta SQLite lokal. Mulai `1.1.1-rc.1` jalur Woowtime diuji dengan PostgreSQL 9.3.3 dan 18.1. Trigger merekam perubahan dan memanggil `pg_notify` dengan payload kosong. Worker Rust memproses antrean di luar transaksi Woowtime. Go dan Flutter tetap menggunakan kontrak yang sama. Waktu data tersedia di MySQL dan waktu layar diperbarui merupakan dua pengukuran terpisah. Diagram alurnya ada di [alur absensi Kanpus](alur-kanpus.md).
 
 ## Kompatibilitas Woowtime
 
