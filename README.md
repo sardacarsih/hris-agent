@@ -1,10 +1,12 @@
 # HRIS Agent
 
+[![Windows CI and Release](https://github.com/sardacarsih/hris-agent/actions/workflows/windows.yml/badge.svg?branch=main)](https://github.com/sardacarsih/hris-agent/actions/workflows/windows.yml)
+
 **Sinkronisasi absensi untuk Windows x64** · Rust · PostgreSQL · Microsoft Access · Oracle · MySQL
 
 HRIS Agent membantu operator kantor pusat dan kebun mengambil catatan mesin absensi, memeriksa rekap, dan mengirim hasilnya ke HRIS. Aplikasi desktop ini tampil dengan nama **HRIS Trigger** dan dijalankan melalui `hristrigger.exe`.
 
-[Mulai cepat](#mulai-cepat) · [Alur data](#alur-data) · [Konfigurasi](#konfigurasi) · [Pemulihan](#pemulihan) · [Build](#build) · [Pengujian](#pengujian)
+[Mulai cepat](#mulai-cepat) · [Alur data](#alur-data) · [Konfigurasi](#konfigurasi) · [Pemulihan](#pemulihan) · [Build](#build) · [Pengujian](#pengujian) · [Rilis Windows](#rilis-windows)
 
 > [!IMPORTANT]
 > Konfigurasi contoh menggunakan **Hanya baca**. Pertahankan `HRIS_LIVE=NO` sampai skema Oracle, transaksi MySQL, dan respons API terverifikasi di staging. Publikasi bulanan mengganti seluruh rekap **KANPUS** di MySQL untuk bulan yang diproses.
@@ -13,7 +15,7 @@ HRIS Agent membantu operator kantor pusat dan kebun mengambil catatan mesin abse
 
 ### Coba tanpa koneksi
 
-Jika Anda mulai dari kode sumber, ikuti [langkah build](#build) untuk membuat paket Windows.
+Unduh `hris-agent-<versi>-windows-x64.zip` dari [GitHub Releases](https://github.com/sardacarsih/hris-agent/releases) dan ekstrak seluruh isinya. Jika rilis belum tersedia, ikuti [langkah build](#build) untuk membuat paket Windows.
 
 1. Tempatkan `hristrigger.exe`, `hris-access.exe`, dan [`.env.example`](.env.example) dalam satu folder. Gunakan folder yang hanya dapat ditulis oleh operator tepercaya.
 2. Jalankan `hristrigger.exe`. Aplikasi membuka **Kanpus harian** tanpa memulai pemantauan.
@@ -200,3 +202,35 @@ cargo +stable-x86_64-pc-windows-msvc test --locked --release --features staging 
 - [ ] Periksa keterlambatan kebun tepat pukul 07.01.00 dan jam pulang shift malam tepat pukul 08.00.00, termasuk saat berganti bulan.
 - [ ] Uji pengiriman berulang, koneksi terputus setelah commit Oracle, pemulihan setelah restart, dan respons nyata setiap API.
 - [ ] Siapkan cadangan dan hentikan penulis lama sebelum mengaktifkan HRIS Agent. Jika perlu beralih kembali, hentikan HRIS Agent dan periksa transaksi terakhir terlebih dahulu.
+
+## Rilis Windows
+
+[Windows CI and Release](https://github.com/sardacarsih/hris-agent/actions/workflows/windows.yml) berjalan untuk push ke `main`, pull request ke `main`, tag versi, dan pemicu manual **Run workflow**. Runner Windows memeriksa format dan Clippy, membangun kedua executable, lalu menjalankan tes lokal termasuk Access, PostgreSQL, dan HTTP. Tes Oracle dan MySQL staging memerlukan lingkungan terpisah.
+
+Setelah tes lulus, unduh artefak `hris-agent-windows` dari halaman run selama 14 hari. Isinya berupa ZIP dan berkas checksum SHA-256. Untuk membuat paket yang sama secara lokal, jalankan `pwsh -NoProfile -File .\package.ps1 -Version v1.0.0` setelah build.
+
+### Menerbitkan versi
+
+Hanya push **tag versi baru** yang menerbitkan GitHub Release. Pilih commit yang sudah lulus CI dan sesuaikan nomor versi pada contoh berikut.
+
+```powershell
+git switch main
+git pull --ff-only origin main
+git tag -a v1.0.0 -m "HRIS Agent v1.0.0"
+git push origin refs/tags/v1.0.0
+```
+
+Tag seperti `v1.0.0` atau `1.0.0` menghasilkan rilis stabil. Tag seperti `v1.1.0-rc.1` menghasilkan prarilis. Workflow memeriksa ulang commit dan checksum sebelum mengunggah ZIP serta berkas `.sha256`. Perbaikan untuk rilis yang sudah terbit menggunakan tag versi baru.
+
+### Memeriksa unduhan
+
+Unduh ZIP dan berkas `.sha256` dari rilis yang sama ke satu folder. Jalankan perintah berikut dengan nama ZIP yang sesuai sebelum mengekstrak paket.
+
+```powershell
+$zip = 'hris-agent-v1.0.0-windows-x64.zip'
+$expected = (Get-Content -LiteralPath "$zip.sha256" -Raw).Split(' ')[0]
+if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {
+    throw 'Checksum berbeda. Unduh ulang paket sebelum menjalankannya.'
+}
+Expand-Archive -LiteralPath $zip -DestinationPath .\hris-agent
+```
