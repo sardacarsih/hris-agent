@@ -2,7 +2,14 @@
 CREATE TEMP TABLE bench_punch AS
 SELECT n % 1000 AS userid, timestamp '2026-12-16' - n * interval '1 second' AS checktime,
        (n%4)::text AS checktype FROM generate_series(1,259200) n;
-CREATE INDEX ON bench_punch(checktime,userid) INCLUDE(checktype);
+DO $$
+BEGIN
+    IF current_setting('server_version_num')::int >= 110000 THEN
+        EXECUTE 'CREATE INDEX ON bench_punch(checktime,userid) INCLUDE(checktype)';
+    ELSE
+        CREATE INDEX ON bench_punch(checktime,userid);
+    END IF;
+END $$;
 VACUUM ANALYZE bench_punch;
 CREATE TEMP TABLE measurements(label text,ms numeric,rows_read int,plan text,buffers int);
 DO $$
@@ -21,7 +28,7 @@ BEGIN
                 FROM bench_punch c WHERE checktime >= %L AND checktime < ''2026-12-16''
                 ORDER BY %s', '2026-12-15 '||test.from_time, test.ordering) INTO output;
             IF i>0 THEN
-                INSERT INTO measurements VALUES(test.label,(output->0->>'Execution Time')::numeric,
+                INSERT INTO measurements VALUES(test.label,coalesce(output->0->>'Execution Time',output->0->>'Total Runtime')::numeric,
                     (output->0->'Plan'->>'Actual Rows')::numeric::int,output->0->'Plan'->>'Node Type',
                     (output->0->'Plan'->>'Local Hit Blocks')::numeric::int);
             END IF;
@@ -29,6 +36,6 @@ BEGIN
     END LOOP;
 END $$;
 SELECT label,plan,count(*) AS samples,rows_read,round(avg(buffers)) AS buffer_hits,
-       percentile_disc(0.50) within group (order by ms) AS p50_ms,
-       percentile_disc(0.95) within group (order by ms) AS p95_ms
+       (array_agg(ms ORDER BY ms))[ceil(count(*)*0.50)::int] AS p50_ms,
+       (array_agg(ms ORDER BY ms))[ceil(count(*)*0.95)::int] AS p95_ms
 FROM measurements GROUP BY label,plan,rows_read ORDER BY label;

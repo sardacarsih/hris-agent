@@ -1,6 +1,16 @@
 # Kanpus real-time dari Woowtime ke MySQL
 
-Mode ini menggunakan PostgreSQL 13 atau lebih baru, Oracle, MySQL InnoDB, serta SQLite lokal. Trigger merekam perubahan dan memanggil `pg_notify` dengan payload kosong. Worker Rust memproses antrean di luar transaksi Woowtime. Go dan Flutter tetap menggunakan kontrak yang sama. Waktu data tersedia di MySQL dan waktu layar diperbarui merupakan dua pengukuran terpisah.
+Mode ini menggunakan PostgreSQL, Oracle, MySQL InnoDB, serta SQLite lokal. Mulai `1.1.1-rc.1` jalur Woowtime diuji dengan PostgreSQL 9.3.3 dan 18.1. Trigger merekam perubahan dan memanggil `pg_notify` dengan payload kosong. Worker Rust memproses antrean di luar transaksi Woowtime. Go dan Flutter tetap menggunakan kontrak yang sama. Waktu data tersedia di MySQL dan waktu layar diperbarui merupakan dua pengukuran terpisah.
+
+## Kompatibilitas Woowtime
+
+- Pakai psql 9.3 atau lebih baru. Gunakan paket aplikasi dan SQL dari versi yang sama. Eksekusi `verify.sql` juga memerlukan `sql/outbox_check.sql` dengan susunan direktori asli.
+- Instalasi baru memakai `bigserial` dan memberi role Agent hak `USAGE` hanya pada sequence ID antrean. Identitas instalasi dan token klaim tidak memerlukan ekstensi PostgreSQL. Token klaim memakai 128 bit acak dari sistem operasi.
+- Schema yang sudah dibuat oleh v1.1.0 di PostgreSQL modern tetap memakai identity. Pertahankan data, stream ID dan SQLite. Jangan instal ulang. Hentikan worker lama, verifikasi dengan login Agent, lalu jalankan satu versi worker.
+- Pada PostgreSQL 9.3 dan 9.4, klaim memakai `FOR UPDATE` dan batas tunggu kunci tiga detik. Mulai 9.5, worker juga memakai `SKIP LOCKED`. Kedua jalur mengambil advisory lock dalam transaksi singkat yang berakhir sebelum komunikasi Oracle atau MySQL.
+- PostgreSQL 9.3 adalah versi lama. Gunakan klaster pengujian terisolasi tanpa data pribadi. Jangan menjalankan migrasi langsung pada database absensi aktif. Persetujuan DBA dan pengujian transaksi vendor tetap diperlukan.
+
+Referensi PostgreSQL 9.3 untuk [sintaks trigger](https://www.postgresql.org/docs/9.3/sql-createtrigger.html), [penguncian baris](https://www.postgresql.org/docs/9.3/sql-select.html) dan [perintah psql](https://www.postgresql.org/docs/9.3/app-psql.html).
 
 ## Instalasi DBA di staging
 
@@ -13,6 +23,7 @@ Gunakan skrip dari checkout yang sama dengan executable. ZIP aplikasi hanya beri
 
 ```powershell
 psql -X -v source_schema=public -f tools/outbox/inventory.sql
+psql -X -v source_schema=public -o woowtime_triggers.sql -f tools/outbox/backup.sql
 psql -X -v source_schema=public -v channel=hris_attendance -f tools/outbox/install.sql
 psql -X -v source_schema=public -v agent_role=agent_reader -f tools/outbox/grants.sql
 psql -X -U agent_reader -f tools/outbox/verify.sql
@@ -20,7 +31,7 @@ psql -X -U agent_reader -f tools/outbox/verify.sql
 
 Kolom waktu disalin dari tipe asli `checktime`. Nilai timestamp tanpa zona diperlakukan sebagai WIB. Timestamptz menyimpan instan asli dan diolah sebagai WIB. ID dan jenis mesin memakai teks. Verifikasi mesin, server dan host Agent memakai jam yang sinkron. Lindungi outbox dan salinan cadangannya karena memuat catatan absensi. Trigger menggunakan hak pemilik fungsi dengan search_path terbatas. Pengguna Agent memiliki CRUD atas antrean untuk klaim, rekonsiliasi dan retensi.
 
-**Risiko operasional** — penulisan outbox adalah bagian transaksi vendor. Kesalahan trigger, kapasitas disk habis atau antrean NOTIFY penuh dapat menggagalkan insert asal. Pantau ruang tabel, durasi commit dan `pg_notification_queue_usage()`. Uji kegagalan ini di lingkungan terisolasi dan siapkan skrip disable sebelum pemasangan.
+**Risiko operasional** — penulisan outbox adalah bagian transaksi vendor. Kesalahan trigger, kapasitas disk habis atau antrean NOTIFY penuh dapat menggagalkan insert asal. Pantau ruang tabel, durasi commit serta umur event tertua. Pakai `pg_notification_queue_usage()` hanya jika fungsi tersedia pada server. Uji kegagalan ini di lingkungan terisolasi dan siapkan skrip disable sebelum pemasangan.
 
 ## Pengoperasian
 
@@ -55,11 +66,50 @@ pwsh -NoProfile -File ./build.ps1
 pwsh -NoProfile -File ./tests/fixtures.ps1 -Benchmark
 ```
 
-Fixture membuat cluster PostgreSQL lokal dengan akun Agent terpisah. Tes memeriksa transaksi rollback, penggabungan 500 event, antrean tertinggal 30 menit melalui simulasi umur event, reconnect, urutan retry, klaim kedaluwarsa, koreksi, retensi, disable dan rollback. Benchmark melakukan 1.000 INSERT setelah pemanasan untuk setiap skenario dengan commit terpisah per INSERT di cluster sementara. Waktu ini mencakup commit lokal dan perlu diuji lagi dengan transaksi vendor.
+Pastikan `initdb`, `pg_ctl` dan `psql` di PATH berasal dari versi PostgreSQL yang diuji. Fixture membuat klaster sementara khusus 127.0.0.1 dengan akun Agent terpisah. Pada 9.x, pengujian memakai autentikasi MD5 dengan kata sandi acak sementara dan kolom Woowtime (varchar, timestamp tanpa zona waktu, varchar). Untuk menguji bentuk kolom itu pada versi modern, tambahkan `-WoowtimeSchema`. Pengujian modern secara bawaan memakai integer dan timestamptz. Tes memeriksa transaksi rollback, penggabungan 500 event, antrean tertinggal 30 menit melalui simulasi umur event, reconnect, urutan retry, klaim kedaluwarsa, koreksi, retensi, disable dan rollback. Benchmark melakukan 1.000 INSERT setelah pemanasan untuk setiap skenario dengan commit terpisah per INSERT di cluster sementara. SQLx mengukur durasi satu perjalanan klien ke server hingga commit, dalam mikrodetik. Selisih p95 hanya berlaku untuk INSERT uji lokal. Latensi sampai MySQL perlu diukur terpisah.
+
+### Hasil uji lokal 1.1.1-rc.1
+
+Hasil satu putaran pada Windows dengan 1.000 INSERT sintetis per kondisi setelah 10 pemanasan. Klien SQLx dan server berada di komputer yang sama. Tidak ada transaksi Oracle atau MySQL dalam pengukuran ini.
+
+| PostgreSQL | Bentuk sumber | p50 tanpa / dengan trigger | p95 tanpa / dengan trigger | Selisih p95 |
+|---|---|---:|---:|---:|
+| 9.3.3 | varchar, timestamp, varchar | 0,167 / 0,311 ms | 0,250 / 0,445 ms | 0,195 ms |
+| 18.1 | integer, timestamptz, text | 0,105 / 0,183 ms | 0,173 / 0,287 ms | 0,114 ms |
+
+Kedua putaran menjalankan 34 tes. Dalam uji persaingan, dua worker mencoba mengambil 500 event yang sama dan hanya satu yang mendapatkannya. Uji tambahan dengan schema serta channel kustom memverifikasi trigger INSERT, UPDATE dan DELETE pada instalasi 9.3.3 yang baru serta schema v1.1.0 pada 18.1.
 
 Untuk tes gabungan opsional, siapkan database lokal sekali pakai bernama `hris_outbox_fixture` di MySQL dengan tabel kosong sesuai [DDL fixture](../tests/outbox_mysql.sql). Isi `HRIS_FIXTURE_OUTBOX_MYSQL` dengan URL ke 127.0.0.1, lalu tambahkan `-OutboxMySql` pada perintah fixture. Tes menggunakan Oracle simulasi, PostgreSQL dan MySQL asli serta koneksi pembaca terpisah. Tes meninggalkan baris sintetis di database MySQL sekali pakai. Gunakan database bersih setiap kali mengulang tes.
 
 Sebelum produksi, jalankan [tes staging Oracle dan MySQL](../README.md#tes-staging). Uji paling sedikit 1.000 absensi valid dengan mesin, Oracle dan MySQL staging yang sebenarnya, termasuk lonjakan 500 event. Bandingkan 13 kolom, jumlah, unit serta duplikasi. Ukur waktu dari tap sampai pembaca MySQL independen melihat hasil yang benar. Target p50 maksimal 2 detik dan p95 maksimal 5 detik. Periksa tambahan latensi INSERT p95 maksimal 10 ms termasuk transaksi vendor. Putuskan Oracle dan MySQL secara terpisah di staging dan uji restart sebelum serta sesudah ACK. Aktivasi produksi menunggu semua kriteria dan persetujuan instalasi. Pantau tujuh hari setelah aktivasi.
+
+## Persiapan PC produksi
+
+Jalankan sebagai Administrator di PC Agent. Tutup HRIS Agent sebelum backup.
+
+```powershell
+pwsh -NoProfile -File tools/deploy/backup.ps1 -AgentDir D:\HRISAgent
+pwsh -NoProfile -File tools/deploy/merge-env.ps1 -AgentDir D:\HRISAgent
+```
+
+`backup.ps1` menyalin seluruh folder Agent termasuk `.env` dan `state/sync.sqlite` ke folder bertanggal khusus Administrators dan SYSTEM, lalu memverifikasi SHA-256. `merge-env.ps1` hanya menerima `HRIS_POSTGRES`, `HRIS_ORACLE_DSN`, `HRIS_ORACLE_USER`, `HRIS_ORACLE_PASSWORD` dan `HRIS_MYSQL` dari `.env.pending`, tidak menampilkan nilainya, tidak mengubah `HRIS_LIVE`, dan menolak koneksi bulanan yang terisi.
+
+## Rekonsiliasi awal
+
+Ekspor hanya-baca untuk hari aktivasi dan sehari sebelumnya ke satu folder terlindungi. Simpan nilai kolom apa adanya tanpa pemangkasan spasi.
+
+| Berkas | Sumber |
+|---|---|
+| `woowtime.csv` | `psql -X -v day=2026-12-16 -o woowtime.csv -f tools/reconcile/woowtime.sql` |
+| `karyawan.csv`, `finger.csv` | Dua SELECT di `tools/reconcile/oracle.sql` |
+| `rekap.csv` | `sql/office.sql` dengan site `KANPUS` dan kedua tanggal |
+| `mysql.csv` | `tools/reconcile/mysql.sql` |
+
+```powershell
+pwsh -NoProfile -File tools/reconcile/compare.ps1 -Dir D:\HRISAgent-recon
+```
+
+Skrip mencetak jumlah Woowtime per tanggal dan menulis `hasil.csv`. `SESUAI`, `BELUM_MASUK`, `REKAP_SESUAI` dan `REKAP_BELUM` dapat diproses rekonsiliasi worker. `KONFLIK_UNIT`, `TIDAK_TERDAFTAR`, `BUKAN_KANPUS`, `DUPLIKAT_ORACLE`, `HANYA_ORACLE`, `REKAP_BERBEDA`, `REKAP_DUPLIKAT` dan `HANYA_MYSQL` menghasilkan exit 1. Tunda aktivasi sampai setiap baris tersebut dijelaskan.
 
 ## Rollback
 

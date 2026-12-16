@@ -1,8 +1,6 @@
 \set ON_ERROR_STOP on
-\if :{?source_schema}
-\else
-  \set source_schema public
-\endif
+\set source_schema :source_schema
+SELECT coalesce(nullif(:'source_schema',':source_schema'),'public') AS source_schema \gset
 BEGIN READ ONLY;
 SELECT current_database(),version(),current_setting('TimeZone'),current_user;
 SELECT table_schema,column_name,data_type,datetime_precision,is_nullable

@@ -3,6 +3,15 @@ use crate::realtime::queue::backoff;
 use sqlx::postgres::PgPoolOptions;
 
 #[test]
+fn lock_syntax_matches_postgres_version() {
+    let legacy = queue::claim_sql(90303);
+    assert!(legacy.contains("FOR UPDATE OF o"));
+    assert!(!legacy.contains("SKIP LOCKED"));
+    assert_eq!(legacy, queue::claim_sql(90426));
+    assert!(queue::claim_sql(90500).contains("FOR UPDATE OF o SKIP LOCKED"));
+}
+
+#[test]
 fn defaults_and_schedules() -> Result<()> {
     let cfg = Config::fixture(&[]);
     let opts = cfg.settings()?;
@@ -80,6 +89,12 @@ fn postgres_outbox() -> Result<()> {
         db::timed(async { Ok(sqlx::query(sql).execute(&admin).await?.rows_affected()) })
     };
     let stats = || db::timed(q.stats());
+    execute(
+        "REVOKE USAGE ON SEQUENCE hris_agent.attendance_outbox_event_id_seq FROM agent_reader",
+    )?;
+    assert!(q.verify().is_err());
+    execute("GRANT USAGE ON SEQUENCE hris_agent.attendance_outbox_event_id_seq TO agent_reader")?;
+    q.verify()?;
     let (tx, rx) = mpsc::sync_channel(1);
     let panel = Shared::default();
     let listener = spawn_listener(agent.clone(), q.settings.channel.clone(), panel.clone(), tx)?;
@@ -100,7 +115,21 @@ fn postgres_outbox() -> Result<()> {
     )?;
     rx.recv_timeout(Duration::from_secs(5))?;
     assert_eq!(stats()?.pending, 500);
-    let claim = q.claim()?;
+    // Both workers wake for the same committed statement. Only one can own the batch.
+    let gate = std::sync::Barrier::new(2);
+    let race = || {
+        gate.wait();
+        q.claim()
+    };
+    let (a, b) = thread::scope(|scope| {
+        let other = scope.spawn(race);
+        (race(), other.join().unwrap())
+    });
+    let (a, b) = (a?, b?);
+    assert_ne!(a.token, b.token);
+    assert!(a.events.is_empty() || b.events.is_empty());
+    let claim = if a.events.is_empty() { b } else { a };
+    assert_eq!(db::timed(q.renew(&claim.token))?, 500);
     let first = &claim.events[0];
     assert_eq!(first.punch.at.to_string(), "2024-02-29 23:59:59.123456");
     assert_eq!(claim.events.len(), 500);
@@ -135,6 +164,7 @@ fn postgres_outbox() -> Result<()> {
         "UPDATE hris_agent.attendance_outbox SET claimed_at=now()-interval '121 seconds' WHERE status='PROCESSING'",
     )?;
     assert!(q.owns(&lost.token, &[lost.events[0].id]).is_err());
+    assert_eq!(db::timed(q.renew(&lost.token))?, 0);
     let resumed = q.claim()?;
     assert_ne!(resumed.token, lost.token);
     let ids: Vec<_> = resumed.events.iter().map(|e| e.id).collect();
@@ -159,8 +189,8 @@ fn postgres_outbox() -> Result<()> {
     assert_eq!(last.events.len(), 1);
     q.finish(&last.token, &[last.events[0].id], "DONE", "UNCHANGED", 0)?;
     assert_eq!(stats()?.done, 1002);
-    execute("UPDATE checkinout SET checktype='D' WHERE userid=501")?;
-    execute("DELETE FROM checkinout WHERE userid=2 AND checktype='B'")?;
+    execute("UPDATE checkinout SET checktype='D' WHERE userid='501'")?;
+    execute("DELETE FROM checkinout WHERE userid='2' AND checktype='B'")?;
     assert_eq!(stats()?.failed, 2);
     let month = Plan::month(
         Mode::Monthly,
@@ -185,6 +215,27 @@ fn postgres_outbox() -> Result<()> {
     assert_eq!(q.cleanup()?, 1002);
     assert_eq!(stats()?.failed, 2);
     assert_eq!(stats()?.pending, 1);
+    let woowtime: bool = db::timed(async {
+        Ok(sqlx::query_scalar(
+            "SELECT atttypid='varchar'::regtype FROM pg_attribute
+            WHERE attrelid='checkinout'::regclass AND attname='userid'",
+        )
+        .fetch_one(&admin)
+        .await?)
+    })?;
+    if woowtime {
+        execute("INSERT INTO checkinout VALUES('00017','2026-01-01 00:00:00.123456',NULL)")?;
+        execute("UPDATE checkinout SET checktype=NULL WHERE userid='00017'")?;
+        let batch = q.claim()?;
+        assert_eq!(batch.events.len(), 2);
+        let event = &batch.events[1];
+        assert_eq!(event.punch.id, "00017");
+        assert_eq!(event.punch.at.to_string(), "2026-01-01 00:00:00.123456");
+        assert!(event.punch.device.is_empty());
+        assert!(!event.correction);
+        q.finish(&batch.token, &[event.id], "DONE", "PUBLISHED", 0)?;
+        q.finish(&batch.token, &[batch.events[0].id], "RETRY", "TEST", 0)?;
+    }
     if let Ok(target) = std::env::var("HRIS_FIXTURE_OUTBOX_MYSQL") {
         let pending = q.claim()?;
         q.finish(
@@ -195,6 +246,60 @@ fn postgres_outbox() -> Result<()> {
             0,
         )?;
         integration(&cfg, &agent, &target, &admin)?;
+    }
+    if std::env::var("HRIS_FIXTURE_BENCHMARK").as_deref() == Ok("1") {
+        db::timed(benchmark_capture(&admin))?;
+    }
+    Ok(())
+}
+
+// PostgreSQL 9.3 cannot commit inside a DO block. Measure each full SQLx round
+// trip on one connection, including implicit commit, on every server version.
+async fn benchmark_capture(admin: &sqlx::PgPool) -> Result<()> {
+    let mut conn = admin.acquire().await?;
+    let disposable: bool = sqlx::query_scalar(
+        "SELECT current_database()='outbox_test'
+        AND current_user='demo' AND inet_server_addr()='127.0.0.1'::inet",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    ensure!(disposable);
+    let count = "SELECT count(*) FROM hris_agent.attendance_outbox";
+    let mut total: i64 = sqlx::query_scalar(count).fetch_one(&mut *conn).await?;
+    for action in ["DISABLE", "ENABLE"] {
+        sqlx::query(&format!(
+            "ALTER TABLE public.checkinout {action} TRIGGER trg_hris_attendance"
+        ))
+        .execute(&mut *conn)
+        .await?;
+        let mut samples = Vec::with_capacity(1000);
+        for i in 0..1010 {
+            let start = Instant::now();
+            sqlx::query(
+                "INSERT INTO public.checkinout(userid,checktime,checktype)
+                VALUES($1::int,clock_timestamp(),'A')",
+            )
+            .bind(20000 + i)
+            .execute(&mut *conn)
+            .await?;
+            if i >= 10 {
+                samples.push(start.elapsed().as_micros());
+            }
+        }
+        if action == "ENABLE" {
+            total += 1010;
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(count)
+                .fetch_one(&mut *conn)
+                .await?,
+            total
+        );
+        samples.sort_unstable();
+        println!(
+            "Trigger {action}: n=1000 p50_us={} p95_us={}",
+            samples[499], samples[949]
+        );
     }
     Ok(())
 }

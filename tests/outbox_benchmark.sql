@@ -1,3 +1,4 @@
+-- Optional server-only measurement for PostgreSQL 11+. For 9.3 use fixtures.ps1 -Benchmark.
 -- Disposable fixture only. Measure isolated INSERT + COMMIT times.
 CREATE TEMP TABLE trigger_time(enabled boolean,elapsed_ms numeric);
 DO $$
