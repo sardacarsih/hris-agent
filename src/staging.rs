@@ -92,6 +92,25 @@ fn mysql_transaction() -> Result<()> {
                 .fetch_one(&mut db)
                 .await?;
         assert_eq!(name, "updated");
+        assert!(
+            mysql::publish_on(&mut db, layout, &daily, &many, async || Ok(()))
+                .await?
+                .is_empty()
+        );
+        many[0].jam_pulang = "17:12:00".into();
+        let expired = mysql::publish_on(&mut db, layout, &daily, &many, async || {
+            anyhow::bail!("expired")
+        })
+        .await;
+        assert!(expired.is_err());
+        let changed = mysql::publish_on(&mut db, layout, &daily, &many, async || Ok(())).await?;
+        assert_eq!(changed, HashSet::from(["X0-KANPUS".into()]));
+        // Simulate a lost outbox ACK. A replay should issue no more writes.
+        assert!(
+            mysql::publish_on(&mut db, layout, &daily, &many, async || Ok(()))
+                .await?
+                .is_empty()
+        );
         if env::var_os("HRIS_TEST_BENCHMARK").is_some() {
             benchmark_mysql(&mut db, layout, &daily, &many[..500]).await?;
         }
@@ -131,6 +150,11 @@ fn mysql_transaction() -> Result<()> {
             .fetch_one(&mut db)
             .await?;
         assert_eq!(count, many.len() as i64);
+        assert!(
+            mysql::publish_on(&mut db, native, &daily, &many, async || Ok(()))
+                .await?
+                .is_empty()
+        );
         Ok(())
     })
 }

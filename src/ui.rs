@@ -2,6 +2,7 @@ use crate::{
     config::Config,
     engine::{self, Job, Output},
     model::*,
+    realtime::Monitor,
     scheduler::{Period, Scheduler},
     state::{Status, Store},
 };
@@ -45,6 +46,7 @@ pub struct App {
     inbox: Period,
     task: Option<Task>,
     timers: Scheduler,
+    office: HashMap<Mode, Monitor>,
     status: Status,
     views: HashMap<Mode, View>,
     log: VecDeque<(String, bool)>,
@@ -96,6 +98,7 @@ impl App {
             inbox: Period::default(),
             task: None,
             timers: Scheduler::default(),
+            office: HashMap::new(),
             status: Status::default(),
             views: HashMap::new(),
             log: VecDeque::new(),
@@ -186,7 +189,54 @@ impl App {
             stage: "Menyiapkan proses".into(),
         })
     }
+    fn watching(&self, mode: Mode) -> bool {
+        self.office.contains_key(&mode) || self.timers.remaining(mode).is_some()
+    }
+    fn schedule_label(&self, mode: Mode) -> String {
+        if mode.office()
+            && let Some(cfg) = &self.snapshot
+        {
+            return match cfg.settings() {
+                Ok(opt) if mode == Mode::Monthly => format!(
+                    "{} WIB · bulan lalu tgl 1 {} WIB",
+                    opt.monthly.format("%H:%M"),
+                    opt.previous.format("%H:%M")
+                ),
+                Ok(opt) if opt.trigger => "Trigger PostgreSQL · LISTEN".into(),
+                Ok(opt) => format!("Polling · {} ms", opt.poll),
+                Err(e) => e.to_string(),
+            };
+        }
+        format!("Interval {} dtk", mode.interval())
+    }
+    fn start_office(&mut self, mode: Mode) {
+        if let Some(cfg) = self.snapshot.clone() {
+            match Monitor::start(cfg, mode) {
+                Ok(m) => {
+                    self.office.insert(mode, m);
+                    self.note(
+                        format!("Memulai {} · {}", mode.label(), self.schedule_label(mode)),
+                        false,
+                    );
+                }
+                Err(e) => self.note(e.to_string(), true),
+            }
+        }
+    }
     fn tick(&mut self, ctx: &Context) {
+        if !self.office.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+            for mode in [Mode::Daily, Mode::Monthly] {
+                if self.office.get(&mode).is_some_and(Monitor::finished) {
+                    let result = self.office.remove(&mode).unwrap().result();
+                    match result {
+                        Ok(()) => self.note(format!("{} dihentikan", mode.label()), false),
+                        Err(e) => self.note(format!("{} · {}", mode.label(), e), true),
+                    }
+                    self.refresh();
+                }
+            }
+        }
         if let Some(t) = &mut self.task {
             ctx.request_repaint_after(Duration::from_millis(120));
             while let Ok(event) = t.rx.try_recv() {
@@ -318,7 +368,7 @@ impl App {
                         FontId::proportional(15.),
                         WHITE,
                     );
-                    if self.timers.remaining(mode).is_some() {
+                    if self.watching(mode) {
                         ui.painter().circle_filled(
                             r.right_center() - vec2(14., 0.),
                             4.,
@@ -334,7 +384,7 @@ impl App {
                     ui.label(label("HRIS Trigger   /   1.0.0", 12., Color32::LIGHT_GRAY));
                     ui.add_space(6.);
                     ui.label(label(
-                        format!("{} pemantauan aktif", self.timers.len()),
+                        format!("{} pemantauan aktif", self.timers.len() + self.office.len()),
                         14.,
                         WHITE,
                     ));
@@ -343,7 +393,7 @@ impl App {
     }
     fn controls(&mut self, ui: &mut Ui) {
         let mode = self.mode;
-        let watching = self.timers.remaining(mode).is_some();
+        let watching = self.watching(mode);
         let idle = self.task.is_none() && self.confirm.is_none();
         panel().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -397,7 +447,7 @@ impl App {
                     let s = if let Some(remaining) = self.timers.remaining(mode) {
                         format!("Cek dalam {} dtk", remaining)
                     } else {
-                        format!("Interval {} dtk", mode.interval())
+                        self.schedule_label(mode)
                     };
                     ui.label(label(s, 13., GRAY));
                 });
@@ -425,6 +475,7 @@ impl App {
                 if watching {
                     if button(ui, "Hentikan", true) {
                         self.timers.stop(mode);
+                        if let Some(m)=self.office.get_mut(&mode){m.stop();}
                         self.note(
                             "Pemantauan dihentikan. Proses yang sedang berjalan akan diselesaikan."
                                 .into(),
@@ -503,6 +554,30 @@ impl App {
                 && let Some((_, time)) = self.status.recent.iter().find(|(q, _)| p == *q)
             {
                 ui.label(label(format!("Sinkronisasi terakhir · {time}"), 13., GRAY));
+            }
+            if let Some(m)=self.office.get(&mode){
+                let p=m.panel.lock().unwrap();
+                if m.stopping{ui.label("Menunggu pekerjaan selesai…");}
+                if !p.message.is_empty(){ui.label(&p.message);}
+                if let Some(w)=&p.warning{ui.colored_label(RED,w);}
+                if mode==Mode::Daily && self.snapshot.as_ref().is_some_and(|cfg|cfg.settings().is_ok_and(|s|s.trigger)){
+                    let n=&p.counts;
+                    let health=|v|match v{Some(true)=>"OK",Some(false)=>"gagal",None=>"belum diuji"};
+                    let stamp=|t:Option<chrono::DateTime<chrono::Utc>>|t.map_or_else(||"—".to_string(),|v|v.with_timezone(&chrono::FixedOffset::east_opt(25200).unwrap()).format("%H:%M:%S%.3f").to_string());
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui|{
+                        ui.colored_label(if p.listener{TEAL}else{RED},if p.listener{"● LISTEN aktif"}else{"● LISTEN belum terhubung"});
+                        ui.label(format!("Oracle {}   MySQL {}   Event {}   Commit {} WIB",health(p.oracle),health(p.mysql),stamp(n.last),stamp(p.commit)));
+                    });
+                    ui.horizontal_wrapped(|ui|{
+                        ui.label(format!("Menunggu {}   Diproses {}   Coba lagi {}   Selesai hari ini {}",n.pending,n.processing,n.retry,n.done));
+                        ui.colored_label(if n.failed>0{RED}else{GRAY},format!("Gagal {}",n.failed));
+                        ui.colored_label(if p.age()>5{RED}else{GRAY},format!("Tertua {} dtk",p.age()));
+                    });
+                    if let Some((median,tail))=p.percentiles(){
+                        ui.label(format!("Finger → MySQL   p50 {median} ms   p95 {tail} ms    ·    Event → commit terakhir {} ms",p.processing_ms.unwrap_or_default()));
+                    }
+                }
             }
             if let Some(t) = &self.task {
                 ui.horizontal(|ui| {
@@ -638,9 +713,14 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.tick(ctx);
-        if self.task.is_some() && ctx.input(|i| i.viewport().close_requested()) {
+        if (self.task.is_some() || !self.office.is_empty())
+            && ctx.input(|i| i.viewport().close_requested())
+        {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.timers.clear();
+            for m in self.office.values_mut() {
+                m.stop();
+            }
             self.note(
                 "Tunggu proses selesai sebelum menutup aplikasi.".into(),
                 true,
@@ -698,7 +778,12 @@ impl eframe::App for App {
                     Job::Publish=>"Kirim rekap Oracle ke tujuan.",
                     _=>plan.mode.route()
                 });
-                if watch{ui.label(format!("Periksa sekarang dan cek setiap {} detik.",plan.mode.interval()));}
+                if watch{
+                    ui.label(self.schedule_label(plan.mode));
+                    if plan.mode==Mode::Daily && self.snapshot.as_ref().is_some_and(|c|c.settings().is_ok_and(|v|v.trigger)){
+                        ui.label("Proses antrean Woowtime, termasuk tanggal sebelumnya. Koreksi masuk pemeriksaan.");
+                    }
+                }
                 if plan.mode==Mode::Monthly && !matches!(job,Job::Import|Job::Reset|Job::Acknowledge){
                     ui.colored_label(RED,"Rekap MySQL KANPUS pada periode ini akan diganti.");
                 }
@@ -706,10 +791,11 @@ impl eframe::App for App {
                     if button(ui,"Batal",false){self.confirm=None}
                     if button(ui,"Lanjutkan",true){
                         self.confirm=None;
-                        if watch{
-                            self.timers.start(plan.clone(),self.period().auto);
+                        if watch && plan.mode.office(){self.start_office(plan.mode);}
+                        else{
+                            if watch{self.timers.start(plan.clone(),self.period().auto);}
+                            self.launch(plan,if watch{Job::Poll}else{job});
                         }
-                        self.launch(plan,if watch{Job::Poll}else{job});
                     }
                 });
             });

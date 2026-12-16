@@ -5,6 +5,7 @@ mod engine;
 mod http;
 mod metrics;
 mod model;
+mod realtime;
 mod scheduler;
 mod state;
 #[cfg(test)]

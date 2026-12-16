@@ -10,6 +10,7 @@ use std::{
 };
 mod mysql;
 mod postgres;
+pub(crate) use mysql::publish_changes;
 pub use mysql::{check_mysql, publish};
 pub use postgres::*;
 
@@ -33,7 +34,7 @@ fn pooled<P: Clone>(
     map.insert(mode, (key, pool.clone()));
     Ok(pool)
 }
-fn timed<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+pub(crate) fn io() -> Result<&'static tokio::runtime::Runtime> {
     static IO: LazyLock<std::io::Result<tokio::runtime::Runtime>> = LazyLock::new(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -41,12 +42,14 @@ fn timed<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
             .build()
     });
     IO.as_ref()
-        .map_err(|_| anyhow::anyhow!("Runtime database gagal"))?
-        .block_on(async {
-            tokio::time::timeout(Duration::from_secs(180), f)
-                .await
-                .context("Batas waktu database terlampaui")?
-        })
+        .map_err(|_| anyhow::anyhow!("Runtime database gagal"))
+}
+pub(crate) fn timed<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    io()?.block_on(async {
+        tokio::time::timeout(Duration::from_secs(180), f)
+            .await
+            .context("Batas waktu database terlampaui")?
+    })
 }
 pub fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_current_thread()

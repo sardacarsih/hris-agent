@@ -82,6 +82,84 @@ pub fn publish(
         write_mysql(&mut db, layout, plan, rows, progress).await
     })
 }
+// A replay after COMMIT but before the outbox ACK must not issue duplicate
+// DML. Compare all 13 business fields on the same MySQL target.
+pub(crate) fn publish_changes(
+    cfg: &Config,
+    plan: &Plan,
+    rows: &[Summary],
+    fence: impl AsyncFn() -> Result<()>,
+) -> Result<HashSet<String>> {
+    timed(async {
+        let (mut db, layout) = mysql(cfg, plan.mode).await?;
+        publish_on(&mut db, layout, plan, rows, fence).await
+    })
+}
+pub(super) async fn publish_on(
+    db: &mut MySqlConnection,
+    layout: Layout,
+    plan: &Plan,
+    rows: &[Summary],
+    fence: impl AsyncFn() -> Result<()>,
+) -> Result<HashSet<String>> {
+    use sqlx::Row;
+    ensure!(
+        plan.mode == Mode::Daily && !rows.is_empty(),
+        "Rekap harian kosong"
+    );
+    plan.validate()?;
+    let mut seen = HashSet::new();
+    for r in rows {
+        ensure!(
+            in_scope(plan, r)? && seen.insert(&r.absenid),
+            "Identitas rekap tidak valid"
+        );
+    }
+    let mut changes = Vec::new();
+    let mut offset = 0;
+    while offset < rows.len() {
+        let size = batch_len(&rows[offset..], layout.packet)?;
+        let chunk = &rows[offset..offset + size];
+        let mut q = QueryBuilder::new("SELECT ABSENID,NAMA,");
+        q.push(if layout.native {
+            "DATE_FORMAT(TANGGAL,'%d-%m-%Y')"
+        } else {
+            "TANGGAL"
+        });
+        q.push(",NAMAHARI,NAMABULAN,INFOLIBUR,INFOLIBUR2,JAMMASUK,JAMTERLAMBAT,JAMISTIRAHAT,JAMKEMBALIISTIRAHAT,TERLAMBATISTIRAHAT,JAMPULANG FROM hrd_absensi");
+        day_filter(&mut q, chunk, plan.start, layout.native);
+        let mut existing = HashMap::new();
+        for r in q.build().fetch_all(&mut *db).await? {
+            let fields = (0..13)
+                .map(|i| {
+                    r.try_get::<Option<String>, _>(i)
+                        .map(Option::unwrap_or_default)
+                })
+                .collect::<sqlx::Result<Vec<_>>>()?;
+            ensure!(
+                existing.insert(fields[0].clone(), fields).is_none(),
+                "Duplikasi rekap MySQL"
+            );
+        }
+        metrics::record(1, existing.len(), 0, 0);
+        changes.extend(
+            chunk
+                .iter()
+                .filter(|row| {
+                    existing
+                        .get(&row.absenid)
+                        .is_none_or(|v| v.as_slice() != row.fields())
+                })
+                .cloned(),
+        );
+        offset += size;
+    }
+    metrics::record(0, 0, 0, rows.len() - changes.len());
+    if !changes.is_empty() {
+        write_fenced(db, layout, plan, &changes, &|_| {}, fence).await?;
+    }
+    Ok(changes.into_iter().map(|r| r.absenid).collect())
+}
 fn batch_len(rows: &[Summary], packet: usize) -> Result<usize> {
     // Allow room for the statement, parameter types and length-encoded strings.
     let mut bytes = 768;
@@ -180,6 +258,16 @@ pub(super) async fn write_mysql(
     rows: &[Summary],
     progress: &dyn Fn(String),
 ) -> Result<()> {
+    write_fenced(db, layout, plan, rows, progress, async || Ok(())).await
+}
+async fn write_fenced(
+    db: &mut MySqlConnection,
+    layout: Layout,
+    plan: &Plan,
+    rows: &[Summary],
+    progress: &dyn Fn(String),
+    fence: impl AsyncFn() -> Result<()>,
+) -> Result<()> {
     plan.validate()?;
     ensure!(
         plan.mode.office() && !rows.is_empty(),
@@ -250,6 +338,7 @@ pub(super) async fn write_mysql(
             "Rekap MySQL tidak lengkap"
         );
     }
+    fence().await?;
     tx.commit().await?;
     metrics::record(0, 0, rows.len() as u64, 0);
     Ok(())

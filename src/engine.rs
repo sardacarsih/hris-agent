@@ -171,14 +171,15 @@ fn office_digest(rows: &[Punch]) -> String {
     }
     format!("{:x}", h.finalize())
 }
-fn window_start(p: &Plan, now: chrono::NaiveDateTime) -> chrono::NaiveDateTime {
-    (now - chrono::Duration::minutes(15)).max(p.start.and_hms_opt(0, 0, 0).unwrap())
+fn window_start(p: &Plan, now: chrono::NaiveDateTime, minutes: i64) -> chrono::NaiveDateTime {
+    (now - chrono::Duration::minutes(minutes)).max(p.start.and_hms_opt(0, 0, 0).unwrap())
 }
-fn can_window(p: &Plan, old: &Mark, now: chrono::DateTime<Local>) -> bool {
+fn can_window(p: &Plan, old: &Mark, now: chrono::DateTime<Local>, seconds: u64) -> bool {
     p.mode == Mode::Daily
         && p.start == now.date_naive()
         && old.window.is_some()
-        && old.can_skip(now.date_naive(), old.count, now.timestamp())
+        && old.day == now.date_naive()
+        && (0..seconds as i64).contains(&(now.timestamp() - old.checked))
 }
 fn merge_window(
     rows: &mut Vec<Punch>,
@@ -264,7 +265,13 @@ fn read_job(cfg: &Config, p: &Plan, job: Job) -> Result<Output> {
         Test => {
             let message = match mode {
                 Mode::Daily | Mode::Monthly => {
-                    format!("Woowtime terhubung · {}", db::server_time(cfg, mode)?)
+                    let server = db::server_time(cfg, mode)?;
+                    if mode == Mode::Daily && cfg.settings()?.trigger {
+                        crate::realtime::preflight(cfg)?;
+                        format!("Woowtime dan trigger terverifikasi · {server}")
+                    } else {
+                        format!("Woowtime terhubung · {server}")
+                    }
                 }
                 Mode::Estate | Mode::Client => format!(
                     "Access terhubung · {} catatan dalam rentang impor",
@@ -377,8 +384,8 @@ impl Sync<'_> {
             {
                 return Ok(Output::status("Belum ada perubahan"));
             }
-            if can_window(p, old, clock) {
-                let start = window_start(p, clock.naive_local());
+            if mode == Mode::Daily && can_window(p, old, clock, cfg.settings()?.reconcile) {
+                let start = window_start(p, clock.naive_local(), cfg.settings()?.lookback);
                 let mut rows = db::office_from(cfg, p, start)?;
                 let read = rows.len();
                 self.stage = "rekonsiliasi";
@@ -428,7 +435,7 @@ impl Sync<'_> {
             self.stage = "rekonsiliasi";
             self.attempted = rows.len() as u64;
             if mode == Mode::Daily {
-                let start = window_start(p, clock.naive_local());
+                let start = window_start(p, clock.naive_local(), cfg.settings()?.lookback);
                 mark.window = Some(
                     rows.iter()
                         .filter(|r| r.at >= start)
@@ -719,7 +726,7 @@ mod tests {
             keys: data[..2].iter().map(row_key).collect(),
             window: Some(data[..2].iter().map(|r| (row_key(r), r.at)).collect()),
         };
-        assert!(can_window(&plan, &old, clock));
+        assert!(can_window(&plan, &old, clock, 300));
         let mut window = data[1..3].to_vec();
         let next = merge_window(&mut window, &old, boundary)?.unwrap();
         let mut unchanged = data[1..3].to_vec();
@@ -730,7 +737,8 @@ mod tests {
         assert!(!can_window(
             &plan,
             &next,
-            clock + chrono::Duration::seconds(1)
+            clock + chrono::Duration::seconds(1),
+            300
         ));
         let mut corrected = data[1..3].to_vec();
         corrected[0].device = "other".into();
@@ -741,7 +749,7 @@ mod tests {
         assert_ne!(office_digest(&changed), office_digest(&data[1..3]));
         let midnight = plan.start.and_hms_opt(0, 0, 0).unwrap();
         assert_eq!(
-            window_start(&plan, midnight + chrono::Duration::minutes(5)),
+            window_start(&plan, midnight + chrono::Duration::minutes(5), 15),
             midnight
         );
         Ok(())

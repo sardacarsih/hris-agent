@@ -59,8 +59,8 @@ flowchart LR
 
 | Mode | Interval | Rentang sumber | Hasil |
 |---|---:|---|---|
-| Kanpus harian | 10 detik | Hari ini | Rekap MySQL untuk karyawan dengan jam masuk |
-| Kanpus bulanan | 10 detik | Bulan berjalan | Penggantian rekap bulanan KANPUS di MySQL |
+| Kanpus harian | Trigger atau polling 1 detik | Tanggal event atau hari ini saat polling | Rekap MySQL untuk ID terdampak |
+| Kanpus bulanan | 22.00 WIB dan tanggal 1 pukul 00.15 WIB | Bulan berjalan dan bulan sebelumnya | Penggantian rekap bulanan KANPUS di MySQL |
 | Kebun | 30 detik | Hari ini dan empat hari sebelumnya | Ekspor DAT, impor Oracle, lalu kirim rekap unit ke API |
 | Kirim dari klien | 5 menit | Hari ini dan kemarin | Unggah `lognewclient.dat` melalui kolom multipart `file` |
 | Terima di server | 90 detik | Isi berkas masuk KSKPKS | Abaikan kode verifikasi `0`, impor Oracle, lalu kirim rekap ke API |
@@ -106,13 +106,17 @@ Pengiriman memerlukan HTTP 2xx dan indikator keberhasilan yang dikenali. JSON se
 
 Setelah memeriksa koneksi staging, ubah `HRIS_LIVE=YES` dan buka ulang aplikasi. Pilih **Sinkron sekali** untuk membaca seluruh rentang sumber. Konfirmasikan mode, unit, dan periode sebelum melanjutkan.
 
-- **Mulai otomatis** langsung memeriksa perubahan sejak posisi tersimpan. **Hentikan** membiarkan pekerjaan aktif selesai dan membatalkan pemeriksaan berikutnya.
-- **Kanpus harian** membaca seluruh hari saat mulai tanpa posisi tersimpan. Siklus berikutnya membaca ulang dari 15 menit terakhir sampai akhir hari. Rekonsiliasi penuh setiap lima menit menangkap catatan yang lebih lama pada hari yang sama. **Kanpus bulanan** dan **Kebun** memeriksa isi ketika jumlah berubah atau setiap lima menit. Klien dan server membaca isi sumber setiap siklus.
+- **Mulai otomatis** mengaktifkan mode yang dipilih. Aktifkan harian dan bulanan secara terpisah. **Hentikan** membiarkan pekerjaan aktif selesai dan membatalkan pemeriksaan berikutnya.
+- **Kanpus harian** pada contoh baru memakai `HRIS_SYNC_MODE=trigger`. DBA memasang outbox terlebih dahulu. Jalankan **Tes sumber** dalam mode baca untuk memeriksa pemasangan. Baca [panduan trigger, pemulihan dan rollback](docs/outbox.md).
+- Konfigurasi tanpa `HRIS_SYNC_MODE` memilih `polling`. Pemeriksaan harian membaca jendela 15 menit dan merekonsiliasi hari ini setiap lima menit. **Kebun** memeriksa isi saat jumlah berubah atau tiap lima menit. Klien dan server membaca isi sumber setiap siklus.
+- **Kanpus bulanan** memeriksa jadwal per 30 detik ketika pemantauan bulanan aktif. Tanggal 1 mencakup periode bulan sebelumnya. Saat mode trigger aktif, selesaikan antrean dan koreksi periode terkait terlebih dahulu.
 - **Impor ke Oracle saja** menyimpan catatan mentah. **Kirim rekap saja** menerbitkan hasil Oracle tanpa membaca ulang sumber. **Reset penghitung** menerima posisi sumber saat ini tanpa mengimpor data.
 
 ### Kinerja Kanpus
 
-Saat ada catatan baru di jendela harian, aplikasi memeriksa jumlah sumber dan membatasi rekap Oracle ke ID terdampak. Jika jumlah berbeda dari perkiraan, aplikasi membaca ulang seluruh hari. SQLite menyimpan cakupan ID untuk pemulihan. **Sinkron sekali** tetap membaca periode lengkap.
+Dalam mode trigger, notifikasi PostgreSQL membangunkan worker Rust. Worker mengambil maksimal 500 event per klaim dan menyimpan kemajuan commit Oracle per event di SQLite. Hanya rekap yang berubah ditulis ke MySQL. Jika koneksi terputus, Agent memeriksa kembali antrean setelah tersambung. Operator meninjau perubahan dan penghapusan sumber serta kegagalan permanen berstatus `FAILED`.
+
+Dalam mode polling, saat ada catatan baru di jendela harian, aplikasi memeriksa jumlah sumber dan membatasi rekap Oracle ke ID terdampak. Jika jumlah berbeda dari perkiraan, aplikasi membaca ulang seluruh hari. SQLite menyimpan cakupan ID untuk pemulihan. **Sinkron sekali** tetap membaca periode lengkap.
 
 Oracle dan MySQL menerima maksimal 500 baris per batch. Penggantian bulanan di MySQL memerlukan daftar karyawan aktif dan tanggal lengkap selain Minggu. Aplikasi memeriksa hasil sebelum commit. Kolom `TANGGAL` dapat memakai tipe `DATE` atau teks konsisten `DD-MM-YYYY`.
 
@@ -124,11 +128,13 @@ Oracle harus menyediakan `HRD_KARYAWAN.IDDATA`. Kanpus dan FBNPAHLAWAN menggunak
 
 Impor Oracle melewati kombinasi ID dan waktu yang sudah ada dengan presisi satu detik. Penghapusan massal Oracle dinonaktifkan. **Biarkan `HRIS_REPLACE_MONTH=NO`** karena nilai `YES` memblokir impor bulanan. Pengaturan ini tidak membatalkan penggantian rekap bulanan di MySQL.
 
-Jika koreksi menghilangkan ID, waktu, atau mesin yang sebelumnya terdeteksi pada Kanpus atau pada hari pemantauan Kebun yang sama, aplikasi memblokir siklus otomatis. Hentikan pemantauan, cocokkan catatan lama di Oracle dengan sumber, lalu jalankan **Sinkron sekali**.
+Pada mode polling, jika koreksi menghilangkan ID, waktu, atau mesin yang sebelumnya terdeteksi pada Kanpus atau pada hari pemantauan Kebun yang sama, aplikasi memblokir siklus otomatis. Hentikan pemantauan, cocokkan catatan lama di Oracle dengan sumber, lalu jalankan **Sinkron sekali**.
 
 Gunakan satu komputer penulis per tujuan. Kunci Windows hanya mencegah dua proses HRIS Agent menulis bersamaan di komputer yang sama.
 
 ## Pemulihan
+
+Untuk **trigger Kanpus**, gunakan status outbox dan [prosedur pemulihan event](docs/outbox.md). Tombol **Pulihkan** di bawah menangani pekerjaan manual, polling, dan mode lain yang memakai tabel SQLite `pending`.
 
 Oracle melakukan commit sebelum publikasi MySQL atau API. Kegagalan publikasi dapat meninggalkan data yang sudah tersimpan di Oracle. Saat muncul **Tertunda**, buka mode dan unit yang ditunjukkan lalu periksa hasil di tujuan sebelum memilih tindakan.
 
@@ -170,6 +176,7 @@ Skrip menghasilkan aplikasi utama x64 dan pembaca Access x86 di `dist\`, beserta
 
 | Lokasi kode | Tanggung jawab |
 |---|---|
+| `src/realtime/`, `tools/outbox/` | Listener, klaim, pemulihan, jadwal Kanpus, dan migrasi PostgreSQL |
 | `src/ui.rs`, `src/scheduler.rs` | Antarmuka, periode, dan jadwal pemantauan |
 | `src/engine.rs`, `src/state.rs` | Urutan sinkronisasi, posisi SQLite, penguncian, dan pemulihan |
 | `src/db.rs`, `src/db/`, `sql/` | Koneksi, transaksi, dan templat rekap Oracle. Kanpus harian dan bulanan berbagi `office.sql` |
