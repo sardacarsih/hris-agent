@@ -114,6 +114,31 @@ Setelah memeriksa koneksi staging, ubah `HRIS_LIVE=YES` dan buka ulang aplikasi.
 - **Kanpus bulanan** memeriksa jadwal per 30 detik ketika pemantauan bulanan aktif. Tanggal 1 mencakup periode bulan sebelumnya. Saat mode trigger aktif, selesaikan antrean dan koreksi periode terkait terlebih dahulu.
 - **Impor ke Oracle saja** menyimpan catatan mentah. **Kirim rekap saja** menerbitkan hasil Oracle tanpa membaca ulang sumber. **Reset penghitung** menerima posisi sumber saat ini tanpa mengimpor data.
 
+### Windows service (Kanpus)
+
+Untuk komputer yang hanya menjalankan Kanpus, pasang sinkronisasi sebagai Windows service. Service berjalan tanpa login, langsung aktif setelah server menyala, dan menjalankan pemantauan harian serta jadwal bulanan sekaligus. Syaratnya `HRIS_LIVE=YES` dan `HRIS_MDB`, `HRIS_UPLOAD_URL`, `HRIS_INBOX`, `HRIS_API_URL`, `HRIS_LEGACY_URL` kosong. Service berjalan sebagai LocalSystem, jadi Oracle Instant Client 64-bit harus berada di samping `hristrigger.exe` atau di `PATH` sistem.
+
+Jalankan sebagai Administrator, sesuaikan folder:
+
+```powershell
+sc.exe create HRISAgent binPath= "\"D:\HRISAgent\hristrigger.exe\" --service" start= delayed-auto DisplayName= "HRIS Agent Kanpus"
+sc.exe description HRISAgent "Sinkronisasi absensi Woowtime ke Oracle HRD dan MySQL"
+sc.exe failure HRISAgent reset= 86400 actions= restart/30000/restart/60000/restart/300000
+sc.exe failureflag HRISAgent 1
+sc.exe start HRISAgent
+```
+
+Jika worker berhenti karena error, service keluar dengan kode gagal dan Windows memulainya ulang sesuai `sc failure`. **Stop** menunggu batch aktif selesai. Alasan berhenti tercatat di `state\sync.log` dengan awalan `service:`.
+
+Selama service aktif, buka `hristrigger.exe` untuk melihat layar **Sinkronisasi Kanpus**. Layar ini hanya membaca `state\status.json` yang ditulis service setiap detik: status service, koneksi Woowtime, Oracle dan MySQL, antrean, gagal, jadwal bulanan berikutnya, dan 50 karyawan terakhir yang diproses. Tombol **Mulai service** atau **Hentikan service** membutuhkan aplikasi yang dibuka sebagai Administrator. **Pulihkan** kiriman tertunda hanya aktif saat service berhenti. Jangan menjalankan **Mulai otomatis** dari aplikasi lama di komputer lain untuk tujuan yang sama.
+
+Untuk melepas service:
+
+```powershell
+sc.exe stop HRISAgent
+sc.exe delete HRISAgent
+```
+
 ### Kinerja Kanpus
 
 Dalam mode trigger, notifikasi PostgreSQL membangunkan worker Rust. Worker mengambil maksimal 500 event per klaim dan menyimpan kemajuan commit Oracle per event di SQLite. Hanya rekap yang berubah ditulis ke MySQL. Jika koneksi terputus, Agent memeriksa kembali antrean setelah tersambung. Operator meninjau perubahan dan penghapusan sumber serta kegagalan permanen berstatus `FAILED`.

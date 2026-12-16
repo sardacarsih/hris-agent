@@ -11,9 +11,11 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveTime, Utc};
 use queue::Queue;
+use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgListener;
 use std::{
     collections::{BTreeMap, VecDeque},
+    path::Path,
     sync::{
         Arc, Mutex,
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
@@ -27,11 +29,11 @@ pub fn preflight(cfg: &Config) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("Periksa koneksi, trigger, channel dan hak akses Woowtime"))?;
     Ok(())
 }
-fn wib() -> FixedOffset {
+pub(crate) fn wib() -> FixedOffset {
     FixedOffset::east_opt(7 * 3600).unwrap()
 }
 type Shared = Arc<Mutex<Panel>>;
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Counts {
     pub pending: i64,
     pub processing: i64,
@@ -40,8 +42,18 @@ pub struct Counts {
     pub done: i64,
     pub age: i64,
     pub last: Option<DateTime<Utc>>,
+    #[serde(skip)]
     next: Option<DateTime<Utc>>,
 }
+/// One employee's events finished in one batch, newest first in `Panel::recent`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Activity {
+    pub at: DateTime<Utc>,
+    pub id: String,
+    pub taps: usize,
+    pub outcome: String,
+}
+const RECENT: usize = 50;
 #[derive(Default)]
 pub struct Panel {
     pub listener: bool,
@@ -54,8 +66,33 @@ pub struct Panel {
     pub latency: VecDeque<i64>,
     pub updated: Option<Instant>,
     pub message: String,
+    pub recent: VecDeque<Activity>,
 }
 impl Panel {
+    /// Adds one row per employee ID, in first-seen order.
+    pub(crate) fn feed<'a>(
+        &mut self,
+        at: DateTime<Utc>,
+        outcome: &str,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) {
+        let mut rows: Vec<Activity> = vec![];
+        for id in ids {
+            match rows.iter_mut().find(|a| a.id == id) {
+                Some(a) => a.taps += 1,
+                None => rows.push(Activity {
+                    at,
+                    id: id.into(),
+                    taps: 1,
+                    outcome: outcome.into(),
+                }),
+            }
+        }
+        for a in rows {
+            self.recent.push_front(a);
+        }
+        self.recent.truncate(RECENT);
+    }
     fn record(&mut self, ms: i64) {
         if ms >= 0 {
             if self.latency.len() == 1000 {
@@ -82,6 +119,82 @@ impl Panel {
         }
         n.age + self.updated.map_or(0, |t| t.elapsed().as_secs() as i64)
     }
+}
+/// What the service shares with the UI through `state/status.json`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub updated: DateTime<Utc>,
+    pub since: DateTime<Utc>,
+    pub listener: bool,
+    pub oracle: Option<bool>,
+    pub mysql: Option<bool>,
+    pub commit: Option<DateTime<Utc>>,
+    pub counts: Counts,
+    pub age: i64,
+    pub p50: Option<i64>,
+    pub p95: Option<i64>,
+    pub warning: Option<String>,
+    pub message: String,
+    /// False when the monthly connections are not configured, so no monthly monitor runs.
+    pub monthly: bool,
+    pub monthly_message: String,
+    pub monthly_warning: Option<String>,
+    pub recent: Vec<Activity>,
+}
+pub const STATUS_FILE: &str = "status.json";
+impl Snapshot {
+    pub fn capture(daily: &Panel, monthly: Option<&Panel>, since: DateTime<Utc>) -> Self {
+        let (p50, p95) = daily.percentiles().unzip();
+        Self {
+            updated: Utc::now(),
+            since,
+            listener: daily.listener,
+            oracle: daily.oracle,
+            mysql: daily.mysql,
+            commit: daily.commit,
+            counts: daily.counts.clone(),
+            age: daily.age(),
+            p50,
+            p95,
+            warning: daily.warning.clone(),
+            message: daily.message.clone(),
+            monthly: monthly.is_some(),
+            monthly_message: monthly.map(|m| m.message.clone()).unwrap_or_default(),
+            monthly_warning: monthly.and_then(|m| m.warning.clone()),
+            recent: daily.recent.iter().cloned().collect(),
+        }
+    }
+    /// Replaces the file atomically so the UI never reads half a write.
+    pub fn write(&self, dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(&mut tmp, self)?;
+        tmp.persist(dir.join(STATUS_FILE))?;
+        Ok(())
+    }
+    pub fn read(dir: &Path) -> Option<Self> {
+        serde_json::from_slice(&std::fs::read(dir.join(STATUS_FILE)).ok()?).ok()
+    }
+}
+/// Next monthly run in WIB: the 00:15 previous-month run on day 1, else today's or tomorrow's 22:00.
+pub fn next_monthly(now: DateTime<FixedOffset>, opts: &Settings) -> DateTime<FixedOffset> {
+    let day = now.date_naive();
+    let at = |d: NaiveDate, t: NaiveTime| d.and_time(t).and_local_timezone(wib()).unwrap();
+    if day.day() == 1 && now.time() < opts.previous {
+        return at(day, opts.previous);
+    }
+    if now.time() < opts.monthly {
+        return at(day, opts.monthly);
+    }
+    let tomorrow = day.succ_opt().unwrap();
+    at(
+        tomorrow,
+        if tomorrow.day() == 1 {
+            opts.previous
+        } else {
+            opts.monthly
+        },
+    )
 }
 pub struct Monitor {
     pub panel: Shared,

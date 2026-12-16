@@ -418,3 +418,77 @@ fn integration(base: &Config, agent: &str, url: &str, admin: &sqlx::PgPool) -> R
     assert!(!w.drain_one()?);
     Ok(())
 }
+
+#[test]
+fn activity_feed_groups_by_id_and_keeps_newest_fifty() {
+    let mut p = Panel::default();
+    let t = Utc::now();
+    p.feed(t, "PUBLISHED", ["3000031", "3000031", "1100131"]);
+    assert_eq!(p.recent.len(), 2);
+    assert_eq!((p.recent[1].id.as_str(), p.recent[1].taps), ("3000031", 2));
+    assert_eq!(p.recent[0].outcome, "PUBLISHED");
+    for i in 0..60 {
+        p.feed(t, "UNCHANGED", [i.to_string().as_str()]);
+    }
+    assert_eq!(p.recent.len(), RECENT);
+    assert_eq!(p.recent[0].id, "59");
+}
+
+#[test]
+fn snapshot_round_trips_through_status_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    assert!(Snapshot::read(dir.path()).is_none());
+    let mut daily = Panel {
+        listener: true,
+        oracle: Some(true),
+        warning: Some("uji".into()),
+        ..Default::default()
+    };
+    daily.record(180);
+    daily.feed(Utc::now(), "PUBLISHED", ["3000031"]);
+    let monthly = Panel {
+        message: "Sinkronisasi 202612".into(),
+        ..Default::default()
+    };
+    let snap = Snapshot::capture(&daily, Some(&monthly), Utc::now());
+    assert!(!Snapshot::capture(&daily, None, Utc::now()).monthly);
+    snap.write(dir.path())?;
+    snap.write(dir.path())?;
+    assert_eq!(Snapshot::read(dir.path()), Some(snap.clone()));
+    assert_eq!((snap.p50, snap.p95), (Some(180), Some(180)));
+    assert_eq!(snap.monthly_message, "Sinkronisasi 202612");
+    Ok(())
+}
+
+#[test]
+fn next_monthly_run_in_wib() -> Result<()> {
+    let opts = Config::fixture(&[]).settings()?;
+    let at = |s: &str| {
+        chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M")
+            .unwrap()
+            .and_local_timezone(wib())
+            .unwrap()
+    };
+    let hm = |t: DateTime<FixedOffset>| t.format("%Y-%m-%d %H:%M").to_string();
+    assert_eq!(
+        hm(next_monthly(at("2026-12-16 20:00"), &opts)),
+        "2026-12-16 22:00"
+    );
+    assert_eq!(
+        hm(next_monthly(at("2026-12-16 22:30"), &opts)),
+        "2026-12-17 22:00"
+    );
+    assert_eq!(
+        hm(next_monthly(at("2027-01-01 00:05"), &opts)),
+        "2027-01-01 00:15"
+    );
+    assert_eq!(
+        hm(next_monthly(at("2027-01-01 08:00"), &opts)),
+        "2027-01-01 22:00"
+    );
+    assert_eq!(
+        hm(next_monthly(at("2026-12-31 23:00"), &opts)),
+        "2027-01-01 00:15"
+    );
+    Ok(())
+}
