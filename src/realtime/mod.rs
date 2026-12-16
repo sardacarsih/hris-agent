@@ -355,6 +355,8 @@ fn monthly(cfg: &Config, opts: &Settings, stop: &Receiver<()>, panel: &Shared) -
     }
 }
 
+const STALLED: &str = "Antrean tertahan, periksa proses lain, koneksi atau pekerjaan tertunda";
+
 struct Listener(tokio::task::JoinHandle<()>);
 impl Drop for Listener {
     fn drop(&mut self) {
@@ -473,14 +475,20 @@ fn monitor(cfg: &Config, opts: &Settings, stop: &Receiver<()>, status: Shared) -
             check_config(cfg)?;
             deadline = None;
             let mut wait = Duration::from_secs(opts.recovery);
-            match worker.drain_one() {
+            let drained = worker.drain_one();
+            if drained.is_ok() {
+                // A transient failure (e.g. the monthly run holding the writer lock) must not
+                // stay on screen once the queue drains again, even with no new events.
+                let mut s = status.lock().unwrap();
+                if s.warning.as_deref() == Some(STALLED) {
+                    s.warning = None;
+                }
+            }
+            match drained {
                 Ok(true) => wait = Duration::ZERO,
                 Ok(false) => (),
                 Err(_) => {
-                    status.lock().unwrap().warning = Some(
-                        "Antrean tertahan, periksa proses lain, koneksi atau pekerjaan tertunda"
-                            .into(),
-                    );
+                    status.lock().unwrap().warning = Some(STALLED.into());
                     wait = Duration::from_secs(1);
                 }
             }
