@@ -1246,8 +1246,23 @@ mod tests {
     }
     #[test]
     fn kanpus_only_needs_other_routes_empty() {
-        assert!(Config::fixture(&[]).kanpus_only());
-        assert!(!Config::fixture(&[("HRIS_MDB", r"D:\att.mdb")]).kanpus_only());
-        assert!(!Config::fixture(&[("HRIS_INBOX", r"D:\inbox")]).kanpus_only());
+        // Empty values in .env win over process env, which the CI fixture run fills.
+        let routes = [
+            "HRIS_MDB",
+            "HRIS_UPLOAD_URL",
+            "HRIS_INBOX",
+            "HRIS_API_URL",
+            "HRIS_LEGACY_URL",
+        ];
+        let with = |key: &str, val: &'static str| {
+            let items: Vec<_> = routes
+                .iter()
+                .map(|&k| (k, if k == key { val } else { "" }))
+                .collect();
+            Config::fixture(&items).kanpus_only()
+        };
+        assert!(with("", ""));
+        assert!(!with("HRIS_MDB", r"D:\att.mdb"));
+        assert!(!with("HRIS_INBOX", r"D:\inbox"));
     }
 }
