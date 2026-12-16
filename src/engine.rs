@@ -1,6 +1,6 @@
 use crate::{
     config::{Config, beside},
-    db, http,
+    db, http, metrics,
     model::*,
     state::{self, Mark, Pending, Stage, Store, Writer},
 };
@@ -156,6 +156,60 @@ fn read_source(cfg: &Config, p: &Plan) -> Result<Vec<Punch>> {
         ),
     }
 }
+// PostgreSQL returns a deterministic time/user/device order. Length prefixes keep
+// field boundaries unambiguous and avoid allocating JSON or sorting a second copy.
+fn office_digest(rows: &[Punch]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for row in rows {
+        h.update(row.at.and_utc().timestamp().to_be_bytes());
+        h.update(row.at.and_utc().timestamp_subsec_nanos().to_be_bytes());
+        for field in [&row.id, &row.device] {
+            h.update((field.len() as u64).to_be_bytes());
+            h.update(field.as_bytes());
+        }
+    }
+    format!("{:x}", h.finalize())
+}
+fn window_start(p: &Plan, now: chrono::NaiveDateTime) -> chrono::NaiveDateTime {
+    (now - chrono::Duration::minutes(15)).max(p.start.and_hms_opt(0, 0, 0).unwrap())
+}
+fn can_window(p: &Plan, old: &Mark, now: chrono::DateTime<Local>) -> bool {
+    p.mode == Mode::Daily
+        && p.start == now.date_naive()
+        && old.window.is_some()
+        && old.can_skip(now.date_naive(), old.count, now.timestamp())
+}
+fn merge_window(
+    rows: &mut Vec<Punch>,
+    old: &Mark,
+    start: chrono::NaiveDateTime,
+) -> Result<Option<Mark>> {
+    let mut window = std::collections::HashMap::with_capacity(rows.len());
+    rows.retain(|row| {
+        let key = row_key(row);
+        let new = !old.keys.contains(&key);
+        window.insert(key, row.at);
+        new
+    });
+    let before = old.window.as_ref().context("Posisi harian belum lengkap")?;
+    ensure!(
+        before
+            .iter()
+            .all(|(key, t)| *t < start || window.contains_key(key)),
+        "Catatan sumber berubah atau dihapus. Periksa Oracle lalu jalankan Sinkron sekali."
+    );
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut mark = old.clone();
+    mark.count += rows.len() as i64;
+    mark.keys.extend(window.keys().cloned());
+    mark.window = Some(window);
+    // Never postpone the full reconciliation by advancing checked on partial reads.
+    mark.digest.clear();
+    Ok(Some(mark))
+}
 fn fingerprint(rows: &[Punch]) -> Result<String> {
     let mut keys = rows
         .iter()
@@ -301,45 +355,116 @@ impl Sync<'_> {
         if job == Publish {
             ensure!(mode != Mode::Client, "Klien hanya mengirim berkas");
             return self.deliver(Pending {
+                affected: None,
                 plan: p.clone(),
                 route,
                 mark: None,
                 stage: Stage::Publish,
             });
         }
-        let day = Local::now().date_naive();
-        let now = Local::now().timestamp();
+        let clock = Local::now();
+        let day = clock.date_naive();
+        let now = clock.timestamp();
         let previous = if job == Poll {
             self.store.mark(p, &route)?
         } else {
             None
         };
         (self.progress)("Membaca sumber".into());
-        if let Some(old) = &previous
-            && matches!(mode, Mode::Monthly | Mode::Estate)
-            && old.can_skip(day, count(cfg, p)?, now)
-        {
-            return Ok(Output::status("Belum ada perubahan"));
+        if let Some(old) = &previous {
+            if matches!(mode, Mode::Monthly | Mode::Estate)
+                && old.can_skip(day, count(cfg, p)?, now)
+            {
+                return Ok(Output::status("Belum ada perubahan"));
+            }
+            if can_window(p, old, clock) {
+                let start = window_start(p, clock.naive_local());
+                let mut rows = db::office_from(cfg, p, start)?;
+                let read = rows.len();
+                self.stage = "rekonsiliasi";
+                self.attempted = read as u64;
+                metrics::stage("window");
+                let mark = merge_window(&mut rows, old, start)?;
+                metrics::record(0, 0, 0, read - rows.len());
+                self.attempted = rows.len() as u64;
+                let Some(mark) = mark else {
+                    return Ok(Output::status("Belum ada perubahan"));
+                };
+                // A correction may have moved an older punch into this window.
+                // A count mismatch requires full verification before writing.
+                if count(cfg, p)? == mark.count {
+                    return self.deliver(Pending {
+                        plan: p.clone(),
+                        route,
+                        mark: Some(mark),
+                        affected: Some(db::affected(&rows)),
+                        stage: Stage::Prepared(rows),
+                    });
+                }
+                metrics::stage("source_full");
+            }
         }
         let mut rows = read_source(cfg, p)?;
+        metrics::stage("reconcile");
         let mut mark = Mark {
             keys: Default::default(),
             day,
             checked: now,
             count: rows.len() as i64,
-            digest: fingerprint(&rows)?,
+            digest: if mode.office() {
+                office_digest(&rows)
+            } else {
+                fingerprint(&rows)?
+            },
+            window: None,
         };
         let unchanged = previous
             .as_ref()
             .is_some_and(|old| old.digest == mark.digest);
-        if unchanged && !matches!(mode, Mode::Monthly | Mode::Estate) {
+        if unchanged && !mode.office() && mode != Mode::Estate {
             return Ok(Output::status("Belum ada perubahan"));
         }
         if job != Import {
             self.stage = "rekonsiliasi";
             self.attempted = rows.len() as u64;
+            if mode == Mode::Daily {
+                let start = window_start(p, clock.naive_local());
+                mark.window = Some(
+                    rows.iter()
+                        .filter(|r| r.at >= start)
+                        .map(|r| (row_key(r), r.at))
+                        .collect(),
+                );
+            }
             reconcile(mode, &mut rows, &mut mark, previous.as_ref())?;
+            metrics::record(
+                0,
+                0,
+                0,
+                if unchanged {
+                    mark.count as usize
+                } else {
+                    mark.count as usize - rows.len()
+                },
+            );
             self.attempted = 0;
+        }
+        // A partial delivery dirties the full digest. Rebuild the complete daily
+        // report once at reconciliation, even if all punches were already inserted.
+        if mode == Mode::Daily
+            && job == Poll
+            && rows.is_empty()
+            && mark.count > 0
+            && chrono::Datelike::weekday(&p.start) != chrono::Weekday::Sun
+            && previous.as_ref().is_some_and(|old| old.digest.is_empty())
+        {
+            return self.deliver(Pending {
+                plan: p.clone(),
+                route,
+                mark: Some(mark),
+                affected: None,
+                stage: Stage::Publish,
+            });
         }
         if job == Reset || unchanged || rows.is_empty() {
             if job != Import {
@@ -360,6 +485,7 @@ impl Sync<'_> {
             if mode == Mode::Client {
                 ensure!(job != Import, "Klien hanya mengirim berkas");
                 return self.deliver(Pending {
+                    affected: None,
                     plan: p.clone(),
                     route,
                     mark: Some(mark),
@@ -368,8 +494,10 @@ impl Sync<'_> {
             }
         }
         if job == Import {
+            metrics::stage("oracle_ids");
             let conn = db::oracle(cfg)?;
-            db::verify_unit(&conn, p, &rows)?;
+            db::verify_ids(&conn, p, &db::affected(&rows))?;
+            metrics::stage("oracle_insert");
             let inserted = db::insert(&conn, p, &rows, self.progress)?;
             conn.commit()?;
             self.completed = inserted;
@@ -381,6 +509,7 @@ impl Sync<'_> {
             return Ok(out);
         }
         self.deliver(Pending {
+            affected: None,
             plan: p.clone(),
             route,
             mark: Some(mark),
@@ -392,6 +521,7 @@ impl Sync<'_> {
         let (cfg, p) = (self.cfg, self.p);
         (self.progress)("Memeriksa tujuan".into());
         self.stage = "tujuan";
+        metrics::stage("destination");
         destination(cfg, p)?;
         let output = if let Stage::Upload(text) = &work.stage {
             ensure!(p.mode == Mode::Client, "Mode unggah tidak sesuai");
@@ -408,31 +538,47 @@ impl Sync<'_> {
             ensure!(p.mode != Mode::Client, "Mode rekap tidak sesuai");
             self.stage = "oracle";
             (self.progress)("Membuka Oracle".into());
+            metrics::stage("oracle_ids");
             let conn = db::oracle(cfg)?;
             let mut inserted = 0;
             let importing = matches!(work.stage, Stage::Prepared(_));
-            if let Stage::Prepared(rows) = &work.stage {
-                self.attempted = rows.len() as u64;
+            if let Some(ids) = work.affected.as_deref() {
+                ensure!(
+                    p.mode == Mode::Daily && !ids.is_empty() && ids.windows(2).all(|w| w[0] < w[1]),
+                    "Cakupan pekerjaan tertunda tidak valid"
+                );
+                if let Stage::Prepared(raw) = &work.stage {
+                    ensure!(ids == db::affected(raw), "ID pemulihan berbeda dari sumber");
+                }
+                db::verify_ids(&conn, p, ids)?;
+            } else if let Stage::Prepared(rows) = &work.stage {
                 db::verify_unit(&conn, p, rows)?;
-                inserted = db::insert(&conn, p, rows, self.progress)?;
             } else {
                 db::verify_unit(&conn, p, &[])?;
             }
+            if let Stage::Prepared(raw) = &mut work.stage {
+                self.attempted = raw.len() as u64;
+                for punch in raw {
+                    punch.name.clear();
+                    punch.code.clear();
+                }
+                metrics::stage("prepare");
+                self.store.save(&work)?;
+            }
+            if let Stage::Prepared(rows) = &work.stage {
+                metrics::stage("oracle_insert");
+                inserted = db::insert(&conn, p, rows, self.progress)?;
+            }
             (self.progress)("Menyusun rekap Oracle".into());
-            let summary = db::report(&conn, p).context("Rekap Oracle gagal")?;
+            metrics::stage("oracle_report");
+            let summary = db::report_scope(&conn, p, work.affected.as_deref())
+                .context("Rekap Oracle gagal")?;
             ensure!(
                 !summary.is_empty() || (importing && p.mode == Mode::Daily),
                 "Rekap kosong, pengiriman dibatalkan"
             );
             if importing {
-                // Persist the recovery intent before committing the independent Oracle transaction.
-                if let Stage::Prepared(raw) = &mut work.stage {
-                    for punch in raw {
-                        punch.name.clear();
-                        punch.code.clear();
-                    }
-                }
-                self.store.save(&work)?;
+                metrics::stage("oracle_commit");
                 conn.commit()?;
                 self.log("oracle_commit", inserted, 0)?;
                 work.stage = Stage::Publish;
@@ -444,6 +590,7 @@ impl Sync<'_> {
                 self.stage = "publikasi";
                 if p.mode.office() {
                     (self.progress)("Menyimpan ke MySQL".into());
+                    metrics::stage("mysql");
                     db::publish(cfg, p, &summary, self.progress)?;
                 } else {
                     (self.progress)("Mengirim rekap ke API".into());
@@ -455,6 +602,7 @@ impl Sync<'_> {
             out
         };
         self.completed = self.attempted;
+        metrics::stage("checkpoint");
         self.stage = "posisi";
         self.store
             .finish(p, &work.route, work.mark.as_ref(), true)?;
@@ -478,7 +626,16 @@ pub fn execute(cfg: Config, p: &Plan, job: Job, progress: &dyn Fn(String)) -> Re
         attempted: 0,
         completed: 0,
     };
+    metrics::reset();
     let result = sync.run();
+    if p.mode.office() {
+        let trace = metrics::finish();
+        let _ = sync.log(
+            &format!("metrics={trace}"),
+            sync.completed,
+            u64::from(result.is_err()),
+        );
+    }
     if let Err(e) = result {
         let _ = sync.log(
             sync.stage,
@@ -529,6 +686,7 @@ mod tests {
     fn late_daily_rows_and_corrections() -> Result<()> {
         let mut rows = demo()?;
         let mut old = Mark {
+            window: None,
             day: rows[0].at.date(),
             count: 5,
             digest: String::new(),
@@ -545,6 +703,47 @@ mod tests {
         rows.push(late.clone());
         reconcile(Mode::Daily, &mut rows, &mut next, Some(&old))?;
         assert_eq!(rows, vec![late]);
+        Ok(())
+    }
+    #[test]
+    fn partial_read_preserves_older_keys_and_deadline() -> Result<()> {
+        let data = demo()?;
+        let clock = Local::now();
+        let plan = Plan::month(Mode::Daily, "", data[0].at.date());
+        let boundary = plan.start.and_hms_opt(7, 0, 0).unwrap();
+        let old = Mark {
+            day: plan.start,
+            count: 2,
+            digest: office_digest(&data[..2]),
+            checked: clock.timestamp() - 299,
+            keys: data[..2].iter().map(row_key).collect(),
+            window: Some(data[..2].iter().map(|r| (row_key(r), r.at)).collect()),
+        };
+        assert!(can_window(&plan, &old, clock));
+        let mut window = data[1..3].to_vec();
+        let next = merge_window(&mut window, &old, boundary)?.unwrap();
+        let mut unchanged = data[1..3].to_vec();
+        assert!(merge_window(&mut unchanged, &next, boundary)?.is_none());
+        assert_eq!(window, data[2..3]);
+        assert_eq!(next.count, 3);
+        assert!(next.keys.contains(&row_key(&data[0])));
+        assert!(!can_window(
+            &plan,
+            &next,
+            clock + chrono::Duration::seconds(1)
+        ));
+        let mut corrected = data[1..3].to_vec();
+        corrected[0].device = "other".into();
+        assert!(merge_window(&mut corrected, &next, boundary).is_err());
+        assert!(merge_window(&mut vec![], &next, boundary).is_err());
+        let mut changed = data[1..3].to_vec();
+        changed[0].device = "new".into();
+        assert_ne!(office_digest(&changed), office_digest(&data[1..3]));
+        let midnight = plan.start.and_hms_opt(0, 0, 0).unwrap();
+        assert_eq!(
+            window_start(&plan, midnight + chrono::Duration::minutes(5)),
+            midnight
+        );
         Ok(())
     }
     #[test]

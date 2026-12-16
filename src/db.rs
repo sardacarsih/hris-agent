@@ -1,113 +1,190 @@
-use crate::{config::Config, model::*};
+use crate::{config::Config, metrics, model::*, state};
 use anyhow::{Context, Result, ensure};
-use chrono::{NaiveDateTime, Timelike};
-use oracle::Connection;
-use sqlx::{Connection as _, MySqlConnection, PgConnection};
+use chrono::{Datelike, NaiveDateTime, Timelike, Weekday};
+use oracle::{Connection, sql_type::ToSql};
+use sqlx::{Connection as _, MySqlConnection};
 use std::{
     collections::{HashMap, HashSet},
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
-fn timed<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-    runtime()?.block_on(async {
-        tokio::time::timeout(Duration::from_secs(180), f)
-            .await
-            .context("Batas waktu database terlampaui")?
-    })
-}
+mod mysql;
+mod postgres;
+pub use mysql::{check_mysql, publish};
+pub use postgres::*;
 
+const BATCH: usize = 500;
+type Pools<P> = Mutex<Option<HashMap<Mode, (String, P)>>>;
+fn pooled<P: Clone>(
+    pools: &Pools<P>,
+    mode: Mode,
+    url: &str,
+    create: impl FnOnce() -> sqlx::Result<P>,
+) -> Result<P> {
+    let key = state::hash(url);
+    let mut guard = pools.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    if let Some((old, pool)) = map.get(&mode)
+        && *old == key
+    {
+        return Ok(pool.clone());
+    }
+    let pool = create()?;
+    map.insert(mode, (key, pool.clone()));
+    Ok(pool)
+}
+fn timed<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    static IO: LazyLock<std::io::Result<tokio::runtime::Runtime>> = LazyLock::new(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+    });
+    IO.as_ref()
+        .map_err(|_| anyhow::anyhow!("Runtime database gagal"))?
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(180), f)
+                .await
+                .context("Batas waktu database terlampaui")?
+        })
+}
 pub fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?)
 }
-async fn woowtime(cfg: &Config, mode: Mode) -> Result<PgConnection> {
-    let url = cfg.database("HRIS_POSTGRES", mode)?;
-    tokio::time::timeout(Duration::from_secs(15), PgConnection::connect(&url))
-        .await?
-        .map_err(|_| anyhow::anyhow!("Koneksi Woowtime gagal. Periksa tunnel dan HRIS_POSTGRES."))
+
+type Columns = Arc<Mutex<HashMap<&'static str, HashSet<String>>>>;
+pub struct Oracle {
+    conn: Connection,
+    columns: Columns,
 }
-pub fn server_time(cfg: &Config, mode: Mode) -> Result<String> {
-    timed(async {
-        Ok(sqlx::query_scalar::<_, String>("SELECT NOW()::text")
-            .fetch_one(&mut woowtime(cfg, mode).await?)
-            .await?)
-    })
+impl std::ops::Deref for Oracle {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
 }
-pub fn office(cfg: &Config, plan: &Plan) -> Result<Vec<Punch>> {
-    let start = plan.start.and_hms_opt(0, 0, 0).unwrap();
-    let end = plan.end.succ_opt().unwrap().and_hms_opt(0, 0, 0).unwrap();
-    let rows = timed(async {
-        let mut conn = woowtime(cfg, plan.mode).await?;
-        let query = sqlx::query_as::<_, (String, NaiveDateTime, String)>(
-            "SELECT userid::text, checktime::timestamp, coalesce(checktype::text,'')
-             FROM checkinout WHERE checktime >= $1 AND checktime < $2 ORDER BY checktime, userid",
-        )
-        .bind(start)
-        .bind(end);
-        Ok::<_, anyhow::Error>(query.fetch_all(&mut conn).await?)
-    })?;
-    rows.into_iter()
-        .map(|(id, at, device)| {
-            ensure!(!id.trim().is_empty(), "Woowtime mengembalikan ID kosong");
-            Ok(Punch {
-                id,
-                at,
-                device,
-                name: String::new(),
-                code: String::new(),
-            })
-        })
-        .collect()
+impl Oracle {
+    fn has(&self, table: &'static str, column: &str) -> Result<bool> {
+        let mut cache = self.columns.lock().unwrap();
+        if let Some(names) = cache.get(table) {
+            return Ok(names.contains(column));
+        }
+        metrics::record(1, 0, 0, 0);
+        let cursor = self.query(&format!("SELECT * FROM {table} WHERE 1=0"), &[])?;
+        let names: HashSet<_> = cursor
+            .column_info()
+            .iter()
+            .map(|col| col.name().to_owned())
+            .collect();
+        let found = names.contains(column);
+        cache.insert(table, names);
+        Ok(found)
+    }
 }
-pub fn oracle(cfg: &Config) -> Result<Connection> {
+pub fn oracle(cfg: &Config) -> Result<Oracle> {
+    static CACHE: Mutex<Option<(String, Columns)>> = Mutex::new(None);
     let user = cfg.need("HRIS_ORACLE_USER")?;
     let pass = cfg.need("HRIS_ORACLE_PASSWORD")?;
     let dsn = cfg.need("HRIS_ORACLE_DSN")?;
+    let key = state::hash(serde_json::to_vec(&[&user, &pass, &dsn])?);
     let conn = Connection::connect(user, pass, dsn)
         .context("Gagal membuka Oracle. Periksa OCI x64 dan .env")?;
     conn.set_call_timeout(Some(Duration::from_secs(120)))?;
-    Ok(conn)
-}
-// HRD_FINGER menyimpan ID tanpa unit. Tolak kunci yang merujuk dua unit.
-pub fn verify_unit(conn: &Connection, plan: &Plan, rows: &[Punch]) -> Result<usize> {
-    let key = if plan.mode.office() || plan.site == "FBNPAHLAWAN" {
-        "ABSENID"
-    } else {
-        "NOABSEN"
-    };
-    // In a shared schema the other units may use a different ID column.
-    let other = if key == "ABSENID" {
-        "NOABSEN"
-    } else {
-        "ABSENID"
-    };
-    let columns = conn.query("SELECT * FROM HRD_KARYAWAN WHERE 1=0", &[])?;
-    let has_other = columns.column_info().iter().any(|c| c.name() == other);
-    let mut sql = format!(
-        "SELECT DISTINCT TRIM(CAST({key} AS VARCHAR2(128))), TRIM(IDDATA) FROM HRD_KARYAWAN WHERE {key} IS NOT NULL"
-    );
-    if has_other {
-        sql.push_str(&format!(" UNION SELECT TRIM(CAST({other} AS VARCHAR2(128))), TRIM(IDDATA)
-            FROM HRD_KARYAWAN WHERE {other} IS NOT NULL AND (TRIM(IDDATA) IS NULL OR TRIM(IDDATA) <> :site)"));
+    let mut cache = CACHE.lock().unwrap();
+    if cache.as_ref().is_none_or(|(k, _)| *k != key) {
+        *cache = Some((key, Default::default()));
     }
-    let mut owners = HashMap::new();
-    let records = if has_other {
-        conn.query_named(&sql, &[("site", &plan.site)])
+    Ok(Oracle {
+        conn,
+        columns: cache.as_ref().unwrap().1.clone(),
+    })
+}
+
+fn id_names(ids: &[String]) -> Vec<String> {
+    (0..ids.len()).map(|i| format!("id{i}")).collect()
+}
+fn id_filter(column: &str, names: &[String]) -> String {
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(
+        " AND TRIM(CAST({column} AS VARCHAR2(128))) IN (:{})",
+        names.join(",:")
+    )
+}
+fn id_binds<'a>(names: &'a [String], ids: &'a [String]) -> Vec<(&'a str, &'a dyn ToSql)> {
+    names
+        .iter()
+        .zip(ids)
+        .map(|(n, id)| (n.as_str(), id as &dyn ToSql))
+        .collect()
+}
+pub fn affected(rows: &[Punch]) -> Vec<String> {
+    let mut ids: Vec<_> = rows
+        .iter()
+        .map(|r| r.id.as_str())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .map(String::from)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+pub fn verify_unit(conn: &Oracle, plan: &Plan, rows: &[Punch]) -> Result<usize> {
+    verify_owners(conn, plan, &affected(rows), true)
+}
+// No owner cache. The alternate key on another unit can also collide with HRD_FINGER.
+pub fn verify_ids(conn: &Oracle, plan: &Plan, ids: &[String]) -> Result<usize> {
+    verify_owners(conn, plan, ids, false)
+}
+fn verify_owners(conn: &Oracle, plan: &Plan, ids: &[String], full: bool) -> Result<usize> {
+    let (key, other) = if plan.mode.office() || plan.site == "FBNPAHLAWAN" {
+        ("ABSENID", "NOABSEN")
     } else {
-        conn.query(&sql, &[])
+        ("NOABSEN", "ABSENID")
     };
-    for record in records.context("Tidak bisa memverifikasi kolom unit Oracle")? {
-        let record = record?;
-        let Some(id) = record.get::<_, Option<String>>(0)? else {
-            continue;
+    let has_other = conn.has("HRD_KARYAWAN", other)?;
+    let mut owners = HashMap::new();
+    // An empty scope explicitly requests a full integrity check.
+    let scope = if full { &[][..] } else { ids };
+    for chunk in scope.chunks(BATCH).chain(scope.is_empty().then_some(scope)) {
+        let names = id_names(chunk);
+        let mut binds = id_binds(&names, chunk);
+        let select = |col: &str| {
+            format!(
+                "SELECT TRIM(CAST({col} AS VARCHAR2(128))),TRIM(IDDATA)
+            FROM HRD_KARYAWAN WHERE {col} IS NOT NULL {}",
+                id_filter(col, &names)
+            )
         };
-        let unit = record.get::<_, Option<String>>(1)?.unwrap_or_default();
-        check_owner(&mut owners, id, unit, &plan.site)?;
+        let mut sql = select(key);
+        if has_other {
+            sql.push_str(&format!(
+                " UNION ALL {} AND (TRIM(IDDATA) IS NULL OR TRIM(IDDATA) <> :site)",
+                select(other)
+            ));
+            binds.push(("site", &plan.site));
+        }
+        metrics::record(1, 0, 0, 0);
+        for record in conn
+            .query_named(&sql, &binds)
+            .context("Tidak bisa memverifikasi kolom unit Oracle")?
+        {
+            let record = record?;
+            metrics::record(0, 1, 0, 0);
+            let Some(id) = record.get::<_, Option<String>>(0)? else {
+                continue;
+            };
+            let unit = record.get::<_, Option<String>>(1)?.unwrap_or_default();
+            check_owner(&mut owners, id, unit, &plan.site)?;
+        }
     }
     let count = owners.values().filter(|v| **v == plan.site).count();
     ensure!(count > 0, "Unit tidak ditemukan di HRD_KARYAWAN");
     ensure!(
-        rows.iter().all(|p| owners.get(&p.id) == Some(&plan.site)),
+        ids.iter().all(|id| owners.get(id) == Some(&plan.site)),
         "ID sumber tidak terdaftar untuk unit ini"
     );
     Ok(count)
@@ -128,6 +205,15 @@ fn check_owner(
     Ok(())
 }
 
+fn unique_punches(rows: &[Punch]) -> Vec<(&Punch, NaiveDateTime)> {
+    let mut seen = HashSet::new();
+    rows.iter()
+        .filter_map(|p| {
+            let at = p.at.with_nanosecond(0).unwrap();
+            seen.insert((&p.id, at)).then_some((p, at))
+        })
+        .collect()
+}
 pub fn insert(
     conn: &Connection,
     plan: &Plan,
@@ -135,82 +221,184 @@ pub fn insert(
     progress: &dyn Fn(String),
 ) -> Result<u64> {
     ensure!(!rows.is_empty(), "Sumber kosong, Oracle tidak diubah");
-    let sql = if plan.mode.office() {
-        "INSERT INTO HRD_FINGER(IDKARYAWAN, ABSENSI, IDMESIN)
-         SELECT :id,:atime,:device FROM dual
-         WHERE NOT EXISTS (SELECT 1 FROM HRD_FINGER WHERE IDKARYAWAN=:id AND ABSENSI=:atime)"
+    ensure!(!conn.autocommit(), "Autocommit Oracle harus nonaktif");
+    let (extra, value) = if plan.mode.office() {
+        ("", "")
     } else {
-        "INSERT INTO HRD_FINGER(IDKARYAWAN, ABSENSI, IDMESIN, KETERANGAN)
-         SELECT :id,:atime,:device,'HRIS TRIGGER' FROM dual
-         WHERE NOT EXISTS (SELECT 1 FROM HRD_FINGER WHERE IDKARYAWAN=:id AND ABSENSI=:atime)"
+        (", KETERANGAN", ",'HRIS TRIGGER'")
     };
-    let mut stmt = conn.statement(sql).build()?;
-    let mut inserted = 0;
-    for (n, p) in rows.iter().enumerate() {
-        let at = p.at.with_nanosecond(0).unwrap();
-        stmt.execute_named(&[("id", &p.id), ("atime", &at), ("device", &p.device)])?;
-        inserted += stmt.row_count()?;
-        if n % 500 == 0 {
-            progress(format!("Oracle  ·  {} / {}", n + 1, rows.len()))
+    let sql=format!("INSERT INTO HRD_FINGER(IDKARYAWAN, ABSENSI, IDMESIN{extra})
+        SELECT s.pid,s.stamp,s.device{value} FROM
+        (SELECT :1 AS pid,:2 AS stamp,:3 AS device FROM dual) s
+        WHERE NOT EXISTS (SELECT 1 FROM HRD_FINGER f WHERE f.IDKARYAWAN=s.pid AND f.ABSENSI=s.stamp)");
+    let unique = unique_punches(rows);
+    let result = (|| -> Result<u64> {
+        // The driver auto-executes a full buffer. Keep one spare slot for explicit flushes.
+        let mut stmt = conn.batch(&sql, BATCH + 1).with_row_counts().build()?;
+        let mut inserted = 0;
+        for (i, chunk) in unique.chunks(BATCH).enumerate() {
+            for (p, at) in chunk {
+                stmt.append_row(&[&p.id, at, &p.device])?;
+            }
+            metrics::record(1, 0, 0, 0);
+            stmt.execute()?;
+            let counts = stmt.row_counts()?;
+            ensure!(
+                counts.len() == chunk.len() && counts.iter().all(|&n| n <= 1),
+                "Hasil batch Oracle tidak sesuai"
+            );
+            inserted += counts.iter().sum::<u64>();
+            progress(format!(
+                "Oracle  ·  {} / {}",
+                i * BATCH + chunk.len(),
+                unique.len()
+            ));
         }
+        Ok(inserted)
+    })();
+    if result.is_err() {
+        conn.rollback()?;
     }
+    let inserted = result?;
+    metrics::record(0, 0, inserted, rows.len() - inserted as usize);
     Ok(inserted)
 }
-pub fn report(conn: &Connection, plan: &Plan) -> Result<Vec<Summary>> {
+pub fn report(conn: &Oracle, plan: &Plan) -> Result<Vec<Summary>> {
+    report_scope(conn, plan, None)
+}
+pub fn report_scope(conn: &Oracle, plan: &Plan, scope: Option<&[String]>) -> Result<Vec<Summary>> {
+    let template = if plan.mode.office() {
+        include_str!("../sql/office.sql")
+    } else if plan.mode == Mode::Estate && plan.site == "FBNPAHLAWAN" {
+        include_str!("../sql/fbn.sql")
+    } else {
+        include_str!("../sql/estate.sql")
+    };
+    if let Some(ids) = scope {
+        ensure!(
+            plan.mode == Mode::Daily && !ids.is_empty(),
+            "Cakupan ID tidak valid"
+        );
+        let mut rows = Vec::new();
+        for chunk in ids.chunks(BATCH) {
+            let partial = query_report(conn, plan, template, chunk)?;
+            let mut seen = HashSet::new();
+            for row in &partial {
+                let id = row
+                    .absenid
+                    .strip_suffix("-KANPUS")
+                    .context("Unit rekap harian salah")?
+                    .trim();
+                ensure!(
+                    chunk.iter().any(|expected| expected == id) && seen.insert(id),
+                    "ID rekap harian di luar cakupan atau duplikat"
+                );
+            }
+            rows.extend(partial);
+        }
+        return Ok(rows);
+    }
+    let rows = query_report(conn, plan, template, &[])?;
+    if plan.mode == Mode::Monthly {
+        metrics::record(1, 0, 0, 0);
+        let roster = conn
+            .query_as::<String>(
+                "SELECT ABSENID || '-' || :1 FROM HRD_KARYAWAN
+            WHERE NONAKTIF='T' AND IDDATA=:2",
+                &[&plan.site, &plan.site],
+            )?
+            .collect::<oracle::Result<Vec<_>>>()?;
+        metrics::record(0, roster.len(), 0, 0);
+        validate_month(plan, &rows, &roster)?;
+    }
+    Ok(rows)
+}
+fn validate_month(plan: &Plan, rows: &[Summary], roster: &[String]) -> Result<()> {
+    let employees: HashSet<_> = roster.iter().collect();
+    let days = plan
+        .start
+        .iter_days()
+        .take_while(|d| *d <= plan.end)
+        .filter(|d| d.weekday() != Weekday::Sun)
+        .count();
+    ensure!(
+        !employees.is_empty()
+            && employees.len() == roster.len()
+            && rows.len() == employees.len() * days,
+        "Jumlah rekap tidak sesuai karyawan aktif dan hari kerja"
+    );
+    let mut seen = HashSet::new();
+    for row in rows {
+        let day = chrono::NaiveDate::parse_from_str(&row.tanggal, "%d-%m-%Y")?;
+        ensure!(
+            employees.contains(&row.absenid)
+                && (plan.start..=plan.end).contains(&day)
+                && day.weekday() != Weekday::Sun
+                && seen.insert((&row.absenid, day)),
+            "Identitas rekap bulanan tidak sesuai"
+        );
+    }
+    Ok(())
+}
+fn query_report(
+    conn: &Oracle,
+    plan: &Plan,
+    template: &str,
+    ids: &[String],
+) -> Result<Vec<Summary>> {
     let (start, end) = plan.dates();
     let period = plan.period();
-    let mut template;
-    let cursor = match plan.mode {
-        Mode::Daily | Mode::Monthly | Mode::Estate
-            if plan.mode.office() || plan.site == "FBNPAHLAWAN" =>
-        {
-            template = match plan.mode {
-                Mode::Daily => include_str!("../sql/daily.sql"),
-                Mode::Monthly => include_str!("../sql/monthly.sql"),
-                _ => include_str!("../sql/fbn.sql"),
+    let names = id_names(ids);
+    let mut binds = id_binds(&names, ids);
+    binds.push(("site", &plan.site));
+    binds.push(("tglawal", &start));
+    binds.push(("tglakhir", &end));
+    let mut sql = template.to_owned();
+    if plan.mode.office() || (plan.mode == Mode::Estate && plan.site == "FBNPAHLAWAN") {
+        let office = sql.contains("/*employee_scope*/");
+        ensure!(office || ids.is_empty(), "Filter ID tidak tersedia");
+        sql = sql
+            .replace("/*employee_scope*/", &id_filter("B.ABSENID", &names))
+            .replace(
+                "/*daily_filter*/",
+                if plan.mode == Mode::Daily {
+                    "AND P.JAM_MASUK IS NOT NULL"
+                } else {
+                    ""
+                },
+            );
+        for (table, alias, marker, legacy) in [
+            (
+                "HRD_LIBURNASIONAL",
+                "LI",
+                "/*holiday_unit*/",
+                "TRUNC(LI.TGLLIBUR) = DN.Tanggal",
+            ),
+            (
+                "HRD_IZIN",
+                "IZ",
+                "/*permission_unit*/",
+                "IZ.NOABSEN = B.ABSENID",
+            ),
+        ] {
+            if conn.has(table, "IDDATA")? {
+                let join = if office { marker } else { legacy };
+                ensure!(
+                    sql.matches(join).count() == 1,
+                    "Kondisi unit rekap tidak dapat dipasang"
+                );
+                sql = sql.replace(join, &format!("{join} AND {alias}.IDDATA = :site"));
             }
-            .to_string();
-            // Holidays can be global or unit-specific depending on the Oracle schema.
-            for (table, alias, join) in [
-                ("HRD_LIBURNASIONAL", "LI", "TRUNC(LI.TGLLIBUR) = DN.Tanggal"),
-                ("HRD_IZIN", "IZ", "IZ.NOABSEN = B.ABSENID"),
-            ] {
-                let columns = conn.query(&format!("SELECT * FROM {table} WHERE 1=0"), &[])?;
-                if columns
-                    .column_info()
-                    .iter()
-                    .any(|col| col.name() == "IDDATA")
-                {
-                    ensure!(
-                        template.matches(join).count() == 1,
-                        "Kondisi unit rekap tidak dapat dipasang"
-                    );
-                    template =
-                        template.replace(join, &format!("{join} AND {alias}.IDDATA = :site"));
-                }
-            }
-            conn.query_named(
-                &template,
-                &[
-                    ("site", &plan.site),
-                    ("tglawal", &start),
-                    ("tglakhir", &end),
-                ],
-            )?
         }
-        _ => conn.query_named(
-            include_str!("../sql/estate.sql"),
-            &[
-                ("site", &plan.site),
-                ("tglawal", &start),
-                ("tglakhir", &end),
-                ("periode", &period),
-            ],
-        )?,
-    };
+    } else {
+        binds.push(("periode", &period));
+    }
+    metrics::record(1, 0, 0, 0);
+    let cursor = conn.query_named(&sql, &binds)?;
     let mut rows = vec![];
     for record in cursor {
         let record = record?;
+        metrics::record(0, 1, 0, 0);
         let field = |name: &str| {
             record
                 .get::<_, Option<String>>(name)
@@ -237,100 +425,63 @@ pub fn report(conn: &Connection, plan: &Plan) -> Result<Vec<Summary>> {
     }
     Ok(rows)
 }
-async fn mysql(cfg: &Config, mode: Mode) -> Result<MySqlConnection> {
-    let url = cfg.database("HRIS_MYSQL", mode)?;
-    let mut conn = tokio::time::timeout(Duration::from_secs(15), MySqlConnection::connect(&url))
-        .await?
-        .map_err(|_| anyhow::anyhow!("Gagal membuka MySQL. Periksa HRIS_MYSQL."))?;
-    let engine:String=sqlx::query_scalar("SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='hrd_absensi'").fetch_one(&mut conn).await?;
-    ensure!(
-        engine.eq_ignore_ascii_case("InnoDB"),
-        "hrd_absensi harus memakai InnoDB"
-    );
-    Ok(conn)
-}
-pub fn check_mysql(cfg: &Config, mode: Mode) -> Result<()> {
-    timed(async {
-        mysql(cfg, mode).await?.close().await?;
-        Ok(())
-    })
-}
-pub fn publish(
-    cfg: &Config,
-    plan: &Plan,
-    rows: &[Summary],
-    progress: &dyn Fn(String),
-) -> Result<()> {
-    ensure!(
-        !rows.is_empty() && plan.mode.office(),
-        "Rekap kosong atau bukan Kanpus"
-    );
-    let mut unique = HashSet::new();
-    for r in rows {
-        ensure!(
-            in_scope(plan, r)? && unique.insert((&r.absenid, &r.tanggal)),
-            "Rekap duplikat atau di luar cakupan"
-        );
-    }
-    timed(async {
-        let mut db = mysql(cfg, plan.mode).await?;
-        write_mysql(&mut db, plan, rows, progress).await
-    })
-}
-async fn write_mysql(
-    db: &mut MySqlConnection,
-    plan: &Plan,
-    rows: &[Summary],
-    progress: &dyn Fn(String),
-) -> Result<()> {
-    let mut tx = db.begin().await?;
-    if plan.mode == Mode::Monthly {
-        sqlx::query("DELETE FROM hrd_absensi WHERE DATE_FORMAT(STR_TO_DATE(TANGGAL,'%d-%m-%Y'),'%Y%m')=? AND IDDATA='KANPUS'")
-                .bind(plan.period()).execute(&mut *tx).await?;
-    }
-    for (i, row) in rows.iter().enumerate() {
-        if plan.mode == Mode::Daily {
-            sqlx::query(
-                "DELETE FROM hrd_absensi WHERE ABSENID=? AND TANGGAL=? AND IDDATA='KANPUS'",
-            )
-            .bind(&row.absenid)
-            .bind(&row.tanggal)
-            .execute(&mut *tx)
-            .await?;
-        }
-        let mut insert=sqlx::query("INSERT INTO hrd_absensi
-                (ABSENID,NAMA,TANGGAL,NAMAHARI,NAMABULAN,INFOLIBUR,INFOLIBUR2,JAMMASUK,JAMTERLAMBAT,JAMISTIRAHAT,JAMKEMBALIISTIRAHAT,TERLAMBATISTIRAHAT,JAMPULANG,IDDATA)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'KANPUS')");
-        for field in row.fields() {
-            insert = insert.bind(field);
-        }
-        insert.execute(&mut *tx).await?;
-        if i % 500 == 0 {
-            progress(format!("MySQL  ·  {} / {}", i + 1, rows.len()))
-        }
-    }
-    tx.commit().await?;
-    Ok(())
-}
-
-pub fn total(cfg: &Config, plan: &Plan) -> Result<i64> {
-    timed(async {
-        Ok(sqlx::query_scalar(
-            "SELECT COUNT(*) FROM checkinout WHERE checktime >= $1 AND checktime < $2",
-        )
-        .bind(plan.start.and_hms_opt(0, 0, 0).unwrap())
-        .bind(plan.end.succ_opt().unwrap().and_hms_opt(0, 0, 0).unwrap())
-        .fetch_one(&mut woowtime(cfg, plan.mode).await?)
-        .await?)
-    })
-}
-
 #[cfg(all(test, feature = "staging"))]
 #[path = "staging.rs"]
 mod staging;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dedup_seconds_across_batches() -> Result<()> {
+        let mut rows = read_log("1\t2024-02-02 07:00:00\t1\t1", false)?;
+        let first = rows[0].clone();
+        for i in 1..=BATCH {
+            let mut row = first.clone();
+            row.at += chrono::Duration::seconds(i as i64);
+            rows.push(row);
+        }
+        let mut duplicate = first.clone();
+        duplicate.device = "B".into();
+        duplicate.at += chrono::Duration::milliseconds(500);
+        rows.push(duplicate);
+        let mut other = first.clone();
+        other.id = "2".into();
+        rows.push(other);
+        let unique = unique_punches(&rows);
+        assert_eq!(unique.len(), BATCH + 2);
+        assert_eq!(unique[0].0.device, first.device);
+        assert_eq!(affected(&rows), ["1", "2"]);
+        Ok(())
+    }
+    #[test]
+    fn complete_month_requires_each_employee_and_workday() -> Result<()> {
+        for date in ["2024-02-01", "2025-02-01", "2026-12-01"] {
+            let plan = Plan::month(Mode::Monthly, "", date.parse()?);
+            let ids = vec!["1-KANPUS".to_owned(), "2-KANPUS".to_owned()];
+            let mut rows = Vec::new();
+            for day in plan
+                .start
+                .iter_days()
+                .take_while(|d| *d <= plan.end)
+                .filter(|d| d.weekday() != Weekday::Sun)
+            {
+                for id in &ids {
+                    rows.push(Summary {
+                        absenid: id.clone(),
+                        tanggal: day.format("%d-%m-%Y").to_string(),
+                        ..Default::default()
+                    });
+                }
+            }
+            validate_month(&plan, &rows, &ids)?;
+            assert!(validate_month(&plan, &rows[1..], &ids).is_err());
+            rows[0] = rows[1].clone();
+            assert!(validate_month(&plan, &rows, &ids).is_err());
+            rows[0].absenid = "3-KANPUS".into();
+            assert!(validate_month(&plan, &rows, &ids).is_err());
+        }
+        Ok(())
+    }
     #[test]
     fn reject_shared_ids_in_either_order() {
         for (a, b) in [("KANPUS", "XYZ"), ("XYZ", "KANPUS")] {

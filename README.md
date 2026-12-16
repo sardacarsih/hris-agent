@@ -107,8 +107,16 @@ Pengiriman memerlukan HTTP 2xx dan indikator keberhasilan yang dikenali. JSON se
 Setelah memeriksa koneksi staging, ubah `HRIS_LIVE=YES` dan buka ulang aplikasi. Pilih **Sinkron sekali** untuk membaca seluruh rentang sumber. Konfirmasikan mode, unit, dan periode sebelum melanjutkan.
 
 - **Mulai otomatis** langsung memeriksa perubahan sejak posisi tersimpan. **Hentikan** membiarkan pekerjaan aktif selesai dan membatalkan pemeriksaan berikutnya.
-- **Kanpus harian** membaca ulang hari ini agar catatan yang datang terlambat tetap terdeteksi. **Kanpus bulanan** dan **Kebun** memeriksa isi ketika jumlah berubah atau setiap lima menit. Klien dan server membaca isi sumber setiap siklus.
+- **Kanpus harian** membaca seluruh hari saat mulai tanpa posisi tersimpan. Siklus berikutnya membaca ulang dari 15 menit terakhir sampai akhir hari. Rekonsiliasi penuh setiap lima menit menangkap catatan yang lebih lama pada hari yang sama. **Kanpus bulanan** dan **Kebun** memeriksa isi ketika jumlah berubah atau setiap lima menit. Klien dan server membaca isi sumber setiap siklus.
 - **Impor ke Oracle saja** menyimpan catatan mentah. **Kirim rekap saja** menerbitkan hasil Oracle tanpa membaca ulang sumber. **Reset penghitung** menerima posisi sumber saat ini tanpa mengimpor data.
+
+### Kinerja Kanpus
+
+Saat ada catatan baru di jendela harian, aplikasi memeriksa jumlah sumber dan membatasi rekap Oracle ke ID terdampak. Jika jumlah berbeda dari perkiraan, aplikasi membaca ulang seluruh hari. SQLite menyimpan cakupan ID untuk pemulihan. **Sinkron sekali** tetap membaca periode lengkap.
+
+Oracle dan MySQL menerima maksimal 500 baris per batch. Penggantian bulanan di MySQL memerlukan daftar karyawan aktif dan tanggal lengkap selain Minggu. Aplikasi memeriksa hasil sebelum commit. Kolom `TANGGAL` dapat memakai tipe `DATE` atau teks konsisten `DD-MM-YYYY`.
+
+Lihat [panduan optimasi database](docs/database.md) untuk inventarisasi indeks, EXPLAIN, hasil benchmark lokal, dan cara membaca p50 serta p95.
 
 ### Perlindungan data
 
@@ -164,7 +172,7 @@ Skrip menghasilkan aplikasi utama x64 dan pembaca Access x86 di `dist\`, beserta
 |---|---|
 | `src/ui.rs`, `src/scheduler.rs` | Antarmuka, periode, dan jadwal pemantauan |
 | `src/engine.rs`, `src/state.rs` | Urutan sinkronisasi, posisi SQLite, penguncian, dan pemulihan |
-| `src/db.rs`, `sql/` | Koneksi database, transaksi, dan empat templat rekap Oracle |
+| `src/db.rs`, `src/db/`, `sql/` | Koneksi, transaksi, dan templat rekap Oracle. Kanpus harian dan bulanan berbagi `office.sql` |
 | `src/model.rs`, `src/http.rs`, `src/config.rs` | Format DAT, model rekap, kontrak HTTP, dan konfigurasi |
 | `access/` | Pembaca ODBC 32-bit yang dijalankan sebagai proses terpisah |
 
@@ -183,14 +191,14 @@ Untuk menyertakan tes integrasi Access dan PostgreSQL, jalankan build terlebih d
 pwsh -NoProfile -File .\tests\fixtures.ps1
 ```
 
-Skrip membuat MDB dan klaster PostgreSQL sementara, menggunakan HTTP lokal, lalu menghentikan PostgreSQL. Lokasi data uji dicetak pada akhir proses. Skrip opsional `tests/reports.ps1 -Legacy <folder-sumber-VB>` membandingkan templat SQL dengan sumber lama.
+Skrip membuat MDB dan klaster PostgreSQL sementara, menggunakan HTTP lokal, lalu menghentikan PostgreSQL. Lokasi data uji dicetak pada akhir proses. Skrip opsional `tests/reports.ps1 -Legacy <folder-sumber-VB>` membandingkan acuan Kanpus di `tests/baseline/` serta templat Kebun dengan sumber lama. Tes Oracle di bawah membandingkan hasil acuan dengan `sql/office.sql`.
 
 ### Tes staging
 
 Gunakan database uji terisolasi. Siapkan kedua koneksi berikut sebelum menjalankan rangkaian tes.
 
 1. **Oracle** — siapkan skema kosong `HRIS_TRIGGER_TEST` dan jalankan `tests/oracle.sql` sekali di skema tersebut. Atur `HRIS_TEST_ORACLE_DSN` dan `HRIS_TEST_ORACLE_PASSWORD`. Tes memeriksa keempat laporan dan melakukan rollback atas data uji.
-2. **MySQL** — atur `HRIS_TEST_MYSQL` ke URL skema uji yang mengizinkan pembuatan tabel sementara. Tes memeriksa rollback, pengulangan, dan pemisahan unit dengan tabel sementara InnoDB.
+2. **MySQL** — atur `HRIS_TEST_MYSQL` ke URL skema uji yang mengizinkan pembuatan tabel sementara. Tes transaksi memeriksa rollback, pengulangan, dan pemisahan unit dengan tabel sementara InnoDB. Tes `mysql_preflight` juga memerlukan tabel uji InnoDB `hrd_absensi` dengan kolom `TANGGAL` untuk pemeriksaan metadata hanya baca.
 
 ```powershell
 cargo +stable-x86_64-pc-windows-msvc test --locked --release --features staging -- db::staging:: --ignored

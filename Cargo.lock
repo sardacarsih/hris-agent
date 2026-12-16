@@ -1142,6 +1142,7 @@ dependencies = [
  "chrono",
  "dotenvy",
  "eframe",
+ "futures-util",
  "oracle",
  "reqwest",
  "serde",

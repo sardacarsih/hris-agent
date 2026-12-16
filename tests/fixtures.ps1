@@ -1,4 +1,5 @@
 # Run with pwsh -File after build.ps1
+param([switch]$Benchmark)
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot -Parent
 Set-Location $root
@@ -34,7 +35,9 @@ try{
     $sql="CREATE TABLE checkinout(userid integer,checktime timestamp,checktype text);
 INSERT INTO checkinout VALUES (17,CURRENT_DATE + time '06:45','A'), (18,CURRENT_DATE + time '07:15','B'),
 (12, date_trunc('month',CURRENT_DATE) + CASE WHEN extract(day from CURRENT_DATE)=1 THEN interval '1 day' ELSE interval '0 days' END,'A'),
-(99, date_trunc('month',CURRENT_DATE)-interval '1 day','A');"
+(99, date_trunc('month',CURRENT_DATE)-interval '1 day','A'),
+(31,'2001-01-01 09:00:00','B'), (31,'2001-01-01 09:00:00','A'),
+(32,'2001-01-01 09:00:00',NULL), (31,'2001-01-02 00:00:00','Z');"
     psql -X -h 127.0.0.1 -p $port -U demo -d postgres -v ON_ERROR_STOP=1 -c $sql
     if($LASTEXITCODE){throw 'fixture setup failed'}
     $env:HRIS_FIXTURE_POSTGRES="postgresql://demo:$env:PGPASSWORD@127.0.0.1:$port/postgres"
@@ -45,6 +48,12 @@ INSERT INTO checkinout VALUES (17,CURRENT_DATE + time '06:45','A'), (18,CURRENT_
         -Wait -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
     Get-Content -LiteralPath $stdout, $stderr
     if ($suite.ExitCode -ne 0) { throw "Tests failed with exit code $($suite.ExitCode)" }
+    if ($Benchmark) {
+        psql -X -h 127.0.0.1 -p $port -U demo -d postgres -v ON_ERROR_STOP=1 -f (Join-Path $root 'tools/explain/woowtime.sql')
+        if($LASTEXITCODE){throw 'PostgreSQL EXPLAIN failed'}
+        psql -X -h 127.0.0.1 -p $port -U demo -d postgres -v ON_ERROR_STOP=1 -f (Join-Path $PSScriptRoot 'benchmark.sql')
+        if($LASTEXITCODE){throw 'PostgreSQL benchmark failed'}
+    }
 }finally{
     pg_ctl -D $cluster -m fast -w stop
     $env:PGPASSWORD=$null

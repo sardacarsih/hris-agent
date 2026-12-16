@@ -8,6 +8,7 @@ staging = []
 
 [dependencies]
 anyhow = "1"
+futures-util = { version = "0.3", default-features = false }
 chrono = { version = "0.4", features = ["serde"] }
 dotenvy = "0.15"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }

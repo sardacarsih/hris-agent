@@ -3,6 +3,7 @@ mod config;
 mod db;
 mod engine;
 mod http;
+mod metrics;
 mod model;
 mod scheduler;
 mod state;
