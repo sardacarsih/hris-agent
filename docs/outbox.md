@@ -38,7 +38,7 @@ Kolom waktu disalin dari tipe asli `checktime`. Nilai timestamp tanpa zona diper
 - Salin [.env.example](../.env.example). Pertahankan `HRIS_LIVE=NO` dan `HRIS_REPLACE_MONTH=NO` saat menjalankan **Tes sumber** dan **Periksa tujuan**. Gunakan `HRIS_SYNC_MODE=trigger` serta channel yang sama dengan instalasi. Tanpa kunci mode, Agent memakai polling setiap 1.000 ms. Mode polling dapat dipilih secara eksplisit.
 - Setelah verifikasi dan persetujuan, matikan semua penulis lama untuk tujuan yang sama, termasuk VB.NET. Gunakan satu komputer penulis. Aktifkan `HRIS_LIVE=YES`, buka ulang Agent, pilih **Kanpus harian → Mulai otomatis** dan konfirmasi. Pertahankan aplikasi berjalan. Perubahan konfigurasi memerlukan restart.
 - Di server khusus Kanpus, pasang Agent sebagai [Windows service](../README.md#windows-service-kanpus) agar harian dan bulanan berjalan tanpa login dan pulih otomatis setelah restart. Langkah GUI di bawah tetap berlaku untuk komputer tanpa service.
-- Pilih **Kanpus bulanan → Mulai otomatis** secara terpisah jika dibutuhkan. Isi kedua koneksi bulanan dan verifikasi tujuannya. Periode yang masih mempunyai event tertunda atau gagal menunggu peninjauan. Jika aplikasi melewatkan satu hari penuh, cocokkan periode yang terlewat sebelum melanjutkan. Jadwal, penggantian MySQL dan ID yang dilewati dijelaskan di [bagian Bulanan](alur-kanpus.md#bulanan).
+- Pilih **Kanpus bulanan → Mulai otomatis** secara terpisah jika dibutuhkan. Isi kedua koneksi bulanan dan verifikasi tujuannya. Periode yang masih mempunyai event tertunda, koreksi tap atau data tap tidak valid menunggu peninjauan; event gagal karena ID (`INVALID_OWNER`, `DUPLICATE_OWNER`) tidak menahan bulanan. Jika aplikasi melewatkan satu hari penuh, cocokkan periode yang terlewat sebelum melanjutkan. Jadwal, penggantian MySQL dan ID yang dilewati dijelaskan di [bagian Bulanan](alur-kanpus.md#bulanan).
 - **Sinkron sekali**, impor manual dan pengiriman ulang manual tetap memakai jalur periode lama. Jangan gunakan pengiriman manual untuk mengatasi konflik ID tanpa meninjau datanya.
 - Monitoring memperlihatkan kondisi LISTEN, hasil akses Oracle dan MySQL terakhir, antrean, event terbaru, commit terakhir, serta p50 dan p95 dari maksimal 1.000 sampel dalam sesi. Persentil diukur dari saat event siap diproses di Woowtime (`available_at`: event baru, jadwal retry atau antre ulang manual) sampai commit MySQL, sehingga event yang diantrekan ulang tidak membawa umur tap aslinya. Jeda mesin mengunggah tap ke Woowtime tidak termasuk. Umur antrean di atas lima detik, listener putus, atau angka gagal di atas nol memerlukan perhatian.
 
@@ -50,7 +50,7 @@ Setiap kelompok tanggal memakai validasi lintas unit dan rekap Oracle sesuai tan
 
 - `PENDING` menunggu, `PROCESSING` sedang diklaim, `RETRY` dijadwalkan ulang setelah 1, 2, 5, 10 lalu 30 detik. Dengan `HRIS_AUTO_RETRY=NO`, kegagalan pemrosesan dialihkan ke `FAILED`.
 - `DONE` menyimpan hasil `PUBLISHED`, `UNCHANGED`, `DUPLICATE` atau `EXCLUDED`. Setiap hari setelah 01.00 WIB worker menghapus hanya DONE lebih tua dari 30 hari secara default.
-- `FAILED` mencakup ID tidak valid, konflik unit dan koreksi. Event ini tampil per ID, dengan nama dari Woowtime, di panel **Perlu ditinjau** pada layar status. UPDATE atau DELETE menyimpan nilai lama serta nilai baru jika ada. Periksa juga event INSERT untuk ID dan tanggal terkait. Tinjau dan cocokkan sumber, Oracle serta MySQL sebelum menandai koreksi sebagai DONE dengan outcome `REVIEWED` melalui tindakan DBA terkontrol untuk event terkait. Tidak ada penghapusan otomatis Oracle.
+- `FAILED` mencakup ID tidak valid atau lintas unit (`INVALID_OWNER`), ID ganda di HRD (`DUPLICATE_OWNER`) dan koreksi. Event ini tampil per ID, dengan nama dari Woowtime, di panel **Perlu ditinjau** pada layar status. UPDATE atau DELETE menyimpan nilai lama serta nilai baru jika ada. Periksa juga event INSERT untuk ID dan tanggal terkait. Tinjau dan cocokkan sumber, Oracle serta MySQL sebelum menandai koreksi sebagai DONE dengan outcome `REVIEWED` melalui tindakan DBA terkontrol untuk event terkait. Tidak ada penghapusan otomatis Oracle.
 - Untuk INSERT gagal yang sudah dapat diproses dan sumbernya masih sah, jalankan `psql -X -v event_id=123 -f tools/outbox/retry.sql` setelah mengganti 123 dengan event yang diperiksa. Skrip hanya mengantrekan ulang INSERT berstatus FAILED.
 - Setiap 30 detik worker memeriksa antrean cadangan. Rekonsiliasi setiap lima menit mencari catatan Woowtime hari ini dan kemarin yang belum terwakili dalam outbox. Ini dapat mengantrekan data yang sudah ada sebelum instalasi. INSERT terlambat yang tertangkap trigger tetap diproses untuk tanggal aslinya tanpa batas dua hari.
 
@@ -73,7 +73,7 @@ END $$;
 COMMIT;
 ```
 
-Setelah periode bulan itu bersih, job bulanan berjalan pada pemeriksaan jadwal berikutnya.
+Untuk `INVALID_OWNER` dan `DUPLICATE_OWNER`, menandai `REVIEWED` hanya merapikan panel, karena event ini tidak menahan bulanan. Untuk koreksi (`CORRECTION_REVIEW`), job bulanan berjalan pada pemeriksaan jadwal berikutnya setelah periode bulan itu bersih.
 
 ```sql
 SELECT status, operation, error_code, outcome, count(*), min(created_at)

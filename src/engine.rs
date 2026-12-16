@@ -564,20 +564,29 @@ impl Sync<'_> {
                     // The monthly read covers every card on the Kanpus machines. Like the daily
                     // queue, skip IDs that are not unique to this unit instead of failing the
                     // month, and check only IDs that have punches (not all of HRD_KARYAWAN).
-                    let mut bad: Vec<_> = db::invalid_owners(&conn, p, &db::affected(rows))?
-                        .into_iter()
-                        .collect();
+                    let bad = db::invalid_owners(&conn, p, &db::affected(rows))?;
                     if !bad.is_empty() {
-                        bad.sort_unstable();
                         let before = rows.len();
-                        rows.retain(|r| !bad.contains(&r.id));
+                        rows.retain(|r| !bad.contains_key(&r.id));
                         let n = before - rows.len();
                         self.log("lewati_id_tidak_valid", 0, n as u64)?;
-                        skipped = format!(
-                            " · {n} tap dilewati ({} ID tidak valid: {})",
-                            bad.len(),
-                            bad.join(", ")
-                        );
+                        let group = |code: &str, label: &str| {
+                            let ids: Vec<_> = bad
+                                .iter()
+                                .filter(|(_, c)| **c == code)
+                                .map(|(id, _)| id.as_str())
+                                .collect();
+                            (!ids.is_empty())
+                                .then(|| format!("{} {label} ({})", ids.len(), ids.join(", ")))
+                        };
+                        let parts: Vec<_> = [
+                            group(db::INVALID_OWNER, "ID bukan karyawan KANPUS"),
+                            group(db::DUPLICATE_OWNER, "ID ganda di HRD"),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                        skipped = format!(" · {n} tap dilewati: {}", parts.join(", "));
                     }
                     let ids = db::affected(rows);
                     if !ids.is_empty() {

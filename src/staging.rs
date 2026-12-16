@@ -196,7 +196,10 @@ fn oracle_reports() -> Result<()> {
         let ids = ["1", "2", "8000003"].map(String::from);
         assert_eq!(
             invalid_owners(&conn, &month, &ids)?,
-            HashSet::from(["2".to_owned(), "8000003".to_owned()])
+            std::collections::BTreeMap::from([
+                ("2".to_owned(), INVALID_OWNER),
+                ("8000003".to_owned(), INVALID_OWNER)
+            ])
         );
         assert_eq!(insert(&conn, &month, &rows, &|_| {})?, 3);
         assert_eq!(insert(&conn, &month, &rows, &|_| {})?, 0);

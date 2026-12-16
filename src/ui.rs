@@ -100,12 +100,14 @@ fn outcome(o: &str) -> (&'static str, Color32) {
         "DUPLICATE" => ("Duplikat", GRAY),
         "EXCLUDED" => ("Di luar rekap", GRAY),
         "INVALID_OWNER" => ("Bukan karyawan", RED),
+        "DUPLICATE_OWNER" => ("ID ganda di HRD", RED),
         _ => ("Lainnya", GRAY),
     }
 }
 fn reason(code: &str) -> &'static str {
     match code {
         "INVALID_OWNER" => "Bukan karyawan HRD",
+        "DUPLICATE_OWNER" => "ID ganda di HRD",
         "CORRECTION_REVIEW" => "Koreksi/hapus tap",
         "INVALID_ROW" => "Data tap tidak valid",
         _ => "Lainnya",
@@ -942,7 +944,7 @@ impl App {
                     panel().show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(label("Perlu ditinjau", 15., RED).strong());
-                        ui.label(label("Event ini tidak masuk Oracle dan menahan rekap bulanan sampai ditinjau DBA.", 12., GRAY));
+                        ui.label(label("Event ini tidak masuk Oracle. ID bukan karyawan atau ganda dibetulkan HR di HRD_KARYAWAN; koreksi tap menahan rekap bulanan sampai ditinjau DBA.", 12., GRAY));
                         ui.separator();
                         Grid::new("failed-grid").striped(true).num_columns(5).min_col_width(90.).show(ui, |ui| {
                             for h in ["ID absen", "Nama di Woowtime", "Alasan", "Event", "Tap terakhir"] {
@@ -1294,6 +1296,7 @@ mod tests {
     #[test]
     fn failure_codes_read_as_reasons() {
         assert_eq!(reason("INVALID_OWNER"), "Bukan karyawan HRD");
+        assert_eq!(reason("DUPLICATE_OWNER"), "ID ganda di HRD");
         assert_eq!(reason("CORRECTION_REVIEW"), "Koreksi/hapus tap");
         assert_eq!(reason("X"), "Lainnya");
     }

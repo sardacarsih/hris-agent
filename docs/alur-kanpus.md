@@ -16,7 +16,7 @@ Kanpus memakai dua pekerjaan yang menulis ke tujuan yang sama:
 | Cakupan | ID dan tanggal pada event | Seluruh bulan kalender (tanggal 1 sampai akhir bulan) |
 | Oracle `HRD_FINGER` | Insert jika belum ada | Insert jika belum ada |
 | MySQL `hrd_absensi` | Hanya baris rekap yang berubah | Ganti rekap KANPUS bulan itu untuk semua hari selain Minggu |
-| ID bermasalah | Event menjadi `FAILED`, tampil di **Perlu ditinjau** | Tap dilewati dan disebut di layar |
+| ID bermasalah | Event menjadi `FAILED`, tampil di **Perlu ditinjau**; event lain tetap diproses | Tap dilewati dan disebut di layar; karyawan lain tetap diproses |
 
 Di server Kanpus, kedua pekerjaan berjalan dalam satu Windows service `HRISAgent`. Layar **Sinkronisasi Kanpus** di `hristrigger.exe` hanya menampilkan status dari service tersebut.
 
@@ -82,9 +82,9 @@ Target dari tap tercatat di Woowtime sampai data terbaca di MySQL: p50 ≤ 2 det
 | `PROCESSING` | Sedang diklaim worker |
 | `RETRY` | Gangguan koneksi; dicoba lagi setelah 1, 2, 5, 10, lalu 30 detik |
 | `DONE` | Selesai. Outcome: `PUBLISHED` (ditulis ke MySQL), `UNCHANGED` (rekap sama), `DUPLICATE` (ID dan waktu yang sama muncul dua kali dalam satu batch), `EXCLUDED` (tidak menghasilkan baris rekap, misalnya hari Minggu atau karyawan nonaktif) atau `REVIEWED` (ditutup DBA setelah ditinjau) |
-| `FAILED` | Perlu ditinjau. Kode error: `INVALID_OWNER` (ID tidak valid untuk KANPUS), `CORRECTION_REVIEW` (koreksi atau hapus tap di Woowtime), `INVALID_ROW` (data tap tidak valid) |
+| `FAILED` | Perlu ditinjau. Kode error: `INVALID_OWNER` (bukan karyawan KANPUS atau lintas unit), `DUPLICATE_OWNER` (ID dipakai lebih dari satu baris KANPUS), `CORRECTION_REVIEW` (koreksi atau hapus tap di Woowtime), `INVALID_ROW` (data tap tidak valid) |
 
-Event `FAILED` tidak masuk Oracle. Event ini juga menahan job bulanan untuk periode yang sama sampai ditinjau. Event `DONE` dihapus otomatis setelah 30 hari.
+Event `FAILED` tidak masuk Oracle. `CORRECTION_REVIEW` dan `INVALID_ROW` juga menahan job bulanan untuk periode yang sama sampai ditinjau DBA. `INVALID_OWNER` dan `DUPLICATE_OWNER` tidak menahan bulanan, karena job bulanan melewati tap ID tersebut sendiri. Event `DONE` dihapus otomatis setelah 30 hari.
 
 ## Bulanan
 
@@ -93,7 +93,7 @@ Job bulanan membangun ulang rekap satu bulan penuh dari Oracle. Fungsinya menang
 ```mermaid
 flowchart TD
     J["Jadwal<br/><small>22.00 WIB, tanggal 1 juga 00.15 WIB</small>"]
-    Q{"Periode bersih?<br/><small>tidak ada event belum DONE</small>"}
+    Q{"Periode bersih?<br/><small>tidak ada koreksi atau event belum selesai</small>"}
     W["Menunggu<br/><small>Bulanan menunggu verifikasi antrean</small>"]
     R["Baca Woowtime<br/><small>semua tap bulan itu</small>"]
     S["Lewati ID tidak valid<br/><small>log lewati_id_tidak_valid</small>"]
@@ -119,7 +119,7 @@ flowchart TD
 
 - **Jadwal.** `HRIS_MONTHLY_SCHEDULE` (default `22:00`) memproses bulan berjalan. Pada tanggal 1, `HRIS_PREVIOUS_MONTH_SCHEDULE` (default `00:15`) memproses bulan sebelumnya. Jam memakai WIB (+07:00). Pemeriksaan jadwal berjalan setiap 30 detik.
 - **Koneksi.** Job memakai `HRIS_POSTGRES_MONTHLY` dan `HRIS_MYSQL_MONTHLY`. Kalau keduanya kosong, service hanya menjalankan harian.
-- **Periode bersih.** Dalam mode trigger, job menunggu sampai tidak ada event outbox yang belum `DONE` untuk tanggal di bulan itu, termasuk `FAILED`. Tinjau dulu event di **Perlu ditinjau**.
+- **Periode bersih.** Dalam mode trigger, job menunggu sampai tidak ada event outbox yang belum `DONE` untuk tanggal di bulan itu. Pengecualiannya event `FAILED` karena ID (`INVALID_OWNER`, `DUPLICATE_OWNER`): event ini tidak menahan bulanan. Koreksi tap (`CORRECTION_REVIEW`) dan data tap tidak valid (`INVALID_ROW`) tetap harus ditinjau dulu.
 - **Penggantian MySQL.** Semua baris `IDDATA='KANPUS'` pada bulan itu, kecuali hari Minggu, dihapus dan diisi ulang dalam satu transaksi. Baris Minggu, misalnya "Libur Minggu" dari proses lain, tidak disentuh. Sebelum commit, hasilnya diperiksa: jumlah baris harus sama dengan karyawan aktif dikali hari kerja.
 - **Sekali per hari.** Run yang sukses dicatat di `state/sync.sqlite`. Run yang gagal dicoba lagi setiap 30 detik sampai berhasil.
 - `HRIS_REPLACE_MONTH` harus `NO`, karena nilai `YES` memblokir job bulanan.
@@ -127,7 +127,7 @@ flowchart TD
 Contoh pesan sukses di layar:
 
 ```text
-Bulanan · 0 masuk Oracle · 4023 rekap dikirim · 202 tap dilewati (14 ID tidak valid: 1000001, 1000002, …)
+Bulanan · 0 masuk Oracle · 4023 rekap dikirim · 202 tap dilewati: 13 ID bukan karyawan KANPUS (1000001, 1000002, …), 1 ID ganda di HRD (1000009)
 ```
 
 ## Aturan ID absen
@@ -140,8 +140,9 @@ Bulanan · 0 masuk Oracle · 4023 rekap dikirim · 202 tap dilewati (14 ID tidak
 | Tidak ada di `HRD_KARYAWAN` | Kartu PJT, CS, visitor | `FAILED/INVALID_OWNER` | Tap dilewati |
 | Hanya terdaftar di unit lain | `NOABSEN` karyawan kebun | `FAILED/INVALID_OWNER` | Tap dilewati |
 | KANPUS dan unit lain sekaligus | ABSENID KANPUS = NOABSEN kebun | `FAILED/INVALID_OWNER` | Tap dilewati |
-| Dua baris KANPUS atau lebih | Karyawan tercatat ganda | Diproses | Tap dilewati |
+| Dua baris KANPUS atau lebih | Karyawan tercatat ganda, atau dua orang memakai ID yang sama | `FAILED/DUPLICATE_OWNER` | Tap dilewati |
 
+- Satu ID bermasalah tidak pernah membatalkan proses. Tapnya ditahan dan dicatat, sedangkan karyawan lain tetap diproses. Tap ID ganda tidak diproses, karena `office.sql` memasangkan tap yang sama ke setiap baris dengan ABSENID tersebut, sehingga bisa tercatat atas nama orang lain.
 - Job bulanan hanya memeriksa ID yang punya tap pada bulan itu. Duplikat di data master untuk ID yang tidak tap tidak menghalangi apa pun.
 - Karyawan yang tapnya dilewati tetap muncul di rekap sesuai roster `office.sql`, tetapi jam masuk dan pulangnya kosong selama tap itu belum ada di Oracle.
 - **Perbaikan dilakukan HR di `HRD_KARYAWAN`**: daftarkan ID baru, pindahkan ID ganda ke satu baris, atau kosongkan `NOABSEN` karyawan nonaktif yang bentrok. Setelah itu, job bulanan berikutnya otomatis mengambil tap tersebut.
@@ -162,7 +163,7 @@ Selama service berjalan, `hristrigger.exe` menampilkan **Sinkronisasi Kanpus**. 
 | **Perlu ditinjau** | Maksimal 20 ID dengan event `FAILED`: ID absen, nama di Woowtime, alasan, jumlah event, dan tap terakhir |
 | **Terakhir diproses** | 50 karyawan terakhir yang masuk MySQL |
 
-Alasan di **Perlu ditinjau**: `INVALID_OWNER` tampil sebagai "Bukan karyawan HRD", `CORRECTION_REVIEW` sebagai "Koreksi/hapus tap", dan `INVALID_ROW` sebagai "Data tap tidak valid".
+Alasan di **Perlu ditinjau**: `INVALID_OWNER` tampil sebagai "Bukan karyawan HRD", `DUPLICATE_OWNER` sebagai "ID ganda di HRD", `CORRECTION_REVIEW` sebagai "Koreksi/hapus tap", dan `INVALID_ROW` sebagai "Data tap tidak valid".
 
 Nama di Woowtime dibaca dari `userinfo`. Role Agent memerlukan `GRANT SELECT (userid, badgenumber, name, deptid, active) ON userinfo`. Tanpa grant itu, kolom nama tampil "—".
 
@@ -174,9 +175,10 @@ Alasan berhenti dan mulai service tercatat di `state/sync.log` dengan awalan `se
 
 | Gejala | Tindakan |
 |---|---|
-| **Perlu ditinjau**: "Bukan karyawan HRD" | Kartu non-karyawan dibiarkan, lalu DBA menandai eventnya `REVIEWED` agar bulanan bisa berjalan. Untuk karyawan, HR mendaftarkan atau membetulkan ID-nya, lalu DBA mengantrekan ulang event INSERT-nya. Lihat [prosedur di outbox.md](outbox.md#pemulihan). |
+| **Perlu ditinjau**: "Bukan karyawan HRD" | Kartu non-karyawan boleh dibiarkan, karena tidak menahan bulanan. DBA dapat menandainya `REVIEWED` agar panel rapi. Untuk karyawan, HR mendaftarkan atau membetulkan ID-nya, lalu DBA mengantrekan ulang event INSERT-nya. Lihat [prosedur di outbox.md](outbox.md#pemulihan). |
+| **Perlu ditinjau**: "ID ganda di HRD" | HR menyisakan satu baris `HRD_KARYAWAN` untuk ID itu: menghapus baris ganda, atau memberi ID baru ke orang lain. Setelah itu DBA mengantrekan ulang event INSERT-nya. Job bulanan berikutnya mengambil tapnya secara otomatis. |
 | **Perlu ditinjau**: "Koreksi/hapus tap" | Cocokkan Woowtime, Oracle dan MySQL untuk ID dan tanggal itu, lalu DBA menandai `REVIEWED`. Oracle tidak pernah dihapus otomatis. |
-| `Bulanan menunggu verifikasi antrean dan koreksi periode ini` | Masih ada event `FAILED` atau belum selesai di bulan itu. Selesaikan **Perlu ditinjau**. |
+| `Bulanan menunggu verifikasi antrean dan koreksi periode ini` | Masih ada koreksi tap, data tap tidak valid, atau event yang belum selesai di bulan itu. Tinjau "Koreksi/hapus tap" dan "Data tap tidak valid" di **Perlu ditinjau**. |
 | `Bulanan gagal: …` | Baca pesannya. Kalau masalahnya koneksi, run akan pulih sendiri dalam 30 detik. Kalau masalahnya data master, teruskan ke HR. |
 | `Antrean tertahan, periksa proses lain, koneksi atau pekerjaan tertunda` | Pengambilan antrean gagal. Peringatan ini hilang sendiri begitu pengambilan berikutnya berhasil. Kalau tetap muncul, periksa koneksi, proses Agent lain, atau pekerjaan **Tertunda**. |
 | `LISTEN terputus` | Koneksi Woowtime putus. Worker menyambung ulang dan membaca antrean. Antrean cadangan tetap diperiksa setiap 30 detik. |
@@ -264,7 +266,7 @@ Atribut yang ditampilkan hanya kolom yang dipakai Agent. `HRD_ABSENSI` menampilk
 
 - **Tipe kunci berbeda.** `HRD_FINGER.IDKARYAWAN` dan `HRD_IZIN.NOABSEN` bertipe NUMBER, sedangkan `HRD_KARYAWAN.ABSENID` bertipe VARCHAR2. `sql/office.sql` membandingkannya langsung (`E.ABSENID = A.IDKARYAWAN`), dan Oracle mengonversi tipenya secara implisit.
 - **Kunci MySQL.** `hrd_absensi.ABSENID` berisi ABSENID dengan akhiran unit, misalnya `1000154-KANPUS`, bersama `IDDATA='KANPUS'` dan `TANGGAL` teks `DD-MM-YYYY`.
-- **Woowtime ke Oracle.** `attendance_outbox.userid` dicocokkan ke `HRD_KARYAWAN.ABSENID` saat validasi. ID yang tidak memenuhi [aturan ID absen](#aturan-id-absen) menjadi `FAILED/INVALID_OWNER` di harian dan dilewati di bulanan.
+- **Woowtime ke Oracle.** `attendance_outbox.userid` dicocokkan ke `HRD_KARYAWAN.ABSENID` saat validasi. ID yang tidak memenuhi [aturan ID absen](#aturan-id-absen) menjadi `FAILED/INVALID_OWNER` atau `FAILED/DUPLICATE_OWNER` di harian, dan dilewati di bulanan.
 - **Libur per unit.** `HRD_LIBURNASIONAL` berlaku untuk semua karyawan dengan `IDDATA` yang sama, dicocokkan per tanggal.
 - **Rekap.** Baris `hrd_absensi` dihitung dari `HRD_FINGER`, `HRD_IZIN` dan `HRD_LIBURNASIONAL` per karyawan per tanggal melalui `sql/office.sql`.
 - **Pelacakan event.** `queue_progress` ada di `state/sync.sqlite` pada PC Agent. Tabel ini mengacu ke `attendance_outbox.event_id` dan `source.stream_id` di Woowtime.
