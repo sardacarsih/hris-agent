@@ -1,0 +1,9 @@
+[package]
+name = "hris-access"
+edition = "2024"
+version = "1.0.0"
+
+[dependencies]
+odbc-api = "11"
+anyhow = "1"
+serde_json = "1"

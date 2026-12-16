@@ -1,0 +1,12 @@
+/target/
+/access/target/
+.env
+*.dat
+*.mdb
+*.accdb
+*.exe
+*.log
+*.log.*
+*.sqlite*
+*.local
+/dist/
