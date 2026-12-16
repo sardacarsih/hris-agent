@@ -103,6 +103,14 @@ fn outcome(o: &str) -> (&'static str, Color32) {
         _ => ("Lainnya", GRAY),
     }
 }
+fn reason(code: &str) -> &'static str {
+    match code {
+        "INVALID_OWNER" => "Bukan karyawan HRD",
+        "CORRECTION_REVIEW" => "Koreksi/hapus tap",
+        "INVALID_ROW" => "Data tap tidak valid",
+        _ => "Lainnya",
+    }
+}
 /// 180 ms, 1,2 dtk, 3 mnt 5 dtk, 2 jam 4 mnt.
 fn duration(ms: i64) -> String {
     let s = ms.max(0) / 1000;
@@ -875,7 +883,10 @@ impl App {
                             "Gagal",
                             num(failed),
                             if failed.unwrap_or(0) > 0 { RED } else { INK },
-                            "Perlu ditinjau di outbox".into(),
+                            match snap.as_ref().map_or(0, |s| s.failed.len()) {
+                                0 => "Perlu ditinjau di outbox".into(),
+                                ids => format!("{ids} ID, lihat Perlu ditinjau"),
+                            },
                         );
                         stat(&mut cols[2], "Selesai hari ini", num(n.map(|(c, _)| c.done)), INK, "Event Woowtime".into());
                         let enabled = self.snapshot.as_ref().is_some_and(Config::monthly_configured);
@@ -922,6 +933,29 @@ impl App {
                             }
                             if !stopped {
                                 ui.label(label("Hentikan service dulu untuk memulihkan.", 12., GRAY));
+                            }
+                        });
+                    });
+                }
+                if let Some(list) = snap.as_ref().map(|s| &s.failed).filter(|l| !l.is_empty()) {
+                    ui.add_space(8.);
+                    panel().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(label("Perlu ditinjau", 15., RED).strong());
+                        ui.label(label("Event ini tidak masuk Oracle dan menahan rekap bulanan sampai ditinjau DBA.", 12., GRAY));
+                        ui.separator();
+                        Grid::new("failed-grid").striped(true).num_columns(5).min_col_width(90.).show(ui, |ui| {
+                            for h in ["ID absen", "Nama di Woowtime", "Alasan", "Event", "Tap terakhir"] {
+                                ui.label(label(h, 12., TEAL).strong());
+                            }
+                            ui.end_row();
+                            for f in list {
+                                ui.label(&f.id);
+                                ui.label(if f.name.is_empty() { "—" } else { &f.name });
+                                ui.colored_label(RED, reason(&f.reason));
+                                ui.label(f.events.to_string());
+                                ui.label(f.last.format("%d-%m %H:%M").to_string());
+                                ui.end_row();
                             }
                         });
                     });
@@ -1256,6 +1290,12 @@ mod tests {
         assert_eq!(duration(185_000), "3 mnt 5 dtk");
         assert_eq!(duration(28_947_395), "8 jam 2 mnt");
         assert_eq!(duration(-5), "0 ms");
+    }
+    #[test]
+    fn failure_codes_read_as_reasons() {
+        assert_eq!(reason("INVALID_OWNER"), "Bukan karyawan HRD");
+        assert_eq!(reason("CORRECTION_REVIEW"), "Koreksi/hapus tap");
+        assert_eq!(reason("X"), "Lainnya");
     }
     #[test]
     fn log_lines_are_condensed() {

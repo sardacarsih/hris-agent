@@ -54,6 +54,16 @@ pub struct Activity {
     pub outcome: String,
 }
 const RECENT: usize = 50;
+/// FAILED outbox events of one punch ID, for review on the status screen.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Failure {
+    pub id: String,
+    /// From Woowtime `userinfo`; empty when the agent role may not read it.
+    pub name: String,
+    pub reason: String,
+    pub events: i64,
+    pub last: chrono::NaiveDateTime,
+}
 #[derive(Default)]
 pub struct Panel {
     pub listener: bool,
@@ -67,6 +77,7 @@ pub struct Panel {
     pub updated: Option<Instant>,
     pub message: String,
     pub recent: VecDeque<Activity>,
+    pub failed: Vec<Failure>,
 }
 impl Panel {
     /// Adds one row per employee ID, in first-seen order.
@@ -140,6 +151,8 @@ pub struct Snapshot {
     pub monthly_message: String,
     pub monthly_warning: Option<String>,
     pub recent: Vec<Activity>,
+    #[serde(default)]
+    pub failed: Vec<Failure>,
 }
 pub const STATUS_FILE: &str = "status.json";
 impl Snapshot {
@@ -162,6 +175,7 @@ impl Snapshot {
             monthly_message: monthly.map(|m| m.message.clone()).unwrap_or_default(),
             monthly_warning: monthly.and_then(|m| m.warning.clone()),
             recent: daily.recent.iter().cloned().collect(),
+            failed: daily.failed.clone(),
         }
     }
     /// Replaces the file atomically so the UI never reads half a write.
@@ -422,6 +436,7 @@ fn monitor(cfg: &Config, opts: &Settings, stop: &Receiver<()>, status: Shared) -
     let mut reconcile = Instant::now() + Duration::from_secs(opts.reconcile);
     let mut cleanup = Instant::now();
     let mut deadline = None;
+    let mut reviewed = -1;
     loop {
         if stopped(stop, Duration::ZERO) {
             return Ok(());
@@ -473,6 +488,13 @@ fn monitor(cfg: &Config, opts: &Settings, stop: &Receiver<()>, status: Shared) -
                 }
             }
             if let Ok(counts) = db::timed(worker.queue.stats()) {
+                // Re-read the review list only when the FAILED count moves.
+                if counts.failed != reviewed
+                    && let Ok(list) = db::timed(worker.queue.failures())
+                {
+                    status.lock().unwrap().failed = list;
+                    reviewed = counts.failed;
+                }
                 if let Some(t) = counts.next {
                     wait = wait.min(
                         (t - Utc::now())

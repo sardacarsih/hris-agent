@@ -415,6 +415,14 @@ fn integration(base: &Config, agent: &str, url: &str, admin: &sqlx::PgPool) -> R
     assert_eq!(count(&mut read)?, 1001);
     assert_eq!(IMPORTED.load(std::sync::atomic::Ordering::Relaxed), 1000);
     assert_eq!(db::timed(w.queue.stats())?.failed, 3);
+    // The fixture has no userinfo table, so names stay empty but the list still loads.
+    let failures = db::timed(w.queue.failures())?;
+    assert_eq!(failures.iter().map(|f| f.events).sum::<i64>(), 3);
+    assert!(
+        failures
+            .iter()
+            .all(|f| !f.reason.is_empty() && f.name.is_empty())
+    );
     assert!(!w.drain_one()?);
     Ok(())
 }
@@ -446,6 +454,13 @@ fn snapshot_round_trips_through_status_file() -> Result<()> {
     };
     daily.record(180);
     daily.feed(Utc::now(), "PUBLISHED", ["3000031"]);
+    daily.failed.push(Failure {
+        id: "8000003".into(),
+        name: "Jay CS Lt.3".into(),
+        reason: "INVALID_OWNER".into(),
+        events: 3,
+        last: "2026-12-16T05:55:52".parse()?,
+    });
     let monthly = Panel {
         message: "Sinkronisasi 202612".into(),
         ..Default::default()
@@ -457,6 +472,12 @@ fn snapshot_round_trips_through_status_file() -> Result<()> {
     assert_eq!(Snapshot::read(dir.path()), Some(snap.clone()));
     assert_eq!((snap.p50, snap.p95), (Some(180), Some(180)));
     assert_eq!(snap.monthly_message, "Sinkronisasi 202612");
+    assert_eq!(snap.failed[0].name, "Jay CS Lt.3");
+    // A status file from a build without the review list still reads.
+    let mut old = serde_json::to_value(&snap)?;
+    old.as_object_mut().unwrap().remove("failed");
+    std::fs::write(dir.path().join(STATUS_FILE), old.to_string())?;
+    assert!(Snapshot::read(dir.path()).is_some_and(|s| s.failed.is_empty()));
     Ok(())
 }
 
