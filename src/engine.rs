@@ -558,7 +558,17 @@ impl Sync<'_> {
                     ensure!(ids == db::affected(raw), "ID pemulihan berbeda dari sumber");
                 }
                 db::verify_ids(&conn, p, ids)?;
-            } else if let Stage::Prepared(rows) = &work.stage {
+            } else if let Stage::Prepared(rows) = &mut work.stage {
+                // The monthly read covers every card on the Kanpus machines; like the
+                // daily queue, skip non-employees instead of rejecting the whole month.
+                if p.mode == Mode::Monthly {
+                    let skip = db::unregistered(&conn, p, &db::affected(rows))?;
+                    if !skip.is_empty() {
+                        let before = rows.len();
+                        rows.retain(|r| !skip.contains(&r.id));
+                        self.log("lewati_bukan_karyawan", 0, (before - rows.len()) as u64)?;
+                    }
+                }
                 db::verify_unit(&conn, p, rows)?;
             } else {
                 db::verify_unit(&conn, p, &[])?;

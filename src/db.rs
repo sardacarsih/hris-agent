@@ -192,6 +192,42 @@ fn verify_owners(conn: &Oracle, plan: &Plan, ids: &[String], full: bool) -> Resu
     );
     Ok(count)
 }
+/// IDs found in no unit of HRD_KARYAWAN: cards of non-employees such as PJT, CS and visitors.
+/// IDs registered to another unit are not returned, so `verify_unit` still rejects them.
+pub fn unregistered(conn: &Oracle, plan: &Plan, ids: &[String]) -> Result<HashSet<String>> {
+    let (key, other) = if plan.mode.office() || plan.site == "FBNPAHLAWAN" {
+        ("ABSENID", "NOABSEN")
+    } else {
+        ("NOABSEN", "ABSENID")
+    };
+    let has_other = conn.has("HRD_KARYAWAN", other)?;
+    let mut known = HashSet::new();
+    for chunk in ids.chunks(BATCH) {
+        let names = id_names(chunk);
+        let binds = id_binds(&names, chunk);
+        let select = |col: &str| {
+            format!(
+                "SELECT TRIM(CAST({col} AS VARCHAR2(128))) FROM HRD_KARYAWAN WHERE {col} IS NOT NULL {}",
+                id_filter(col, &names)
+            )
+        };
+        let mut sql = select(key);
+        if has_other {
+            sql.push_str(&format!(" UNION {}", select(other)));
+        }
+        metrics::record(1, 0, 0, 0);
+        for record in conn.query_named(&sql, &binds)? {
+            if let Some(id) = record?.get::<_, Option<String>>(0)? {
+                known.insert(id);
+            }
+        }
+    }
+    Ok(ids
+        .iter()
+        .filter(|id| !known.contains(*id))
+        .cloned()
+        .collect())
+}
 fn check_owner(
     owners: &mut HashMap<String, String>,
     id: String,
