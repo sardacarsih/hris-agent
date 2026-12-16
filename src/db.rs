@@ -250,7 +250,7 @@ fn check_owner(
     if let Some(previous) = owners.get(&id) {
         ensure!(
             previous == &unit || (previous != site && unit != site),
-            "ID absensi dipakai lintas unit. Proses dibatalkan."
+            "ID absensi {id} dipakai lintas unit ({previous} dan {unit}). Proses dibatalkan."
         );
     }
     owners.insert(id, unit);
@@ -554,7 +554,11 @@ mod tests {
         for (a, b) in [("KANPUS", "XYZ"), ("XYZ", "KANPUS")] {
             let mut owners = HashMap::new();
             check_owner(&mut owners, "17".into(), a.into(), "KANPUS").unwrap();
-            assert!(check_owner(&mut owners, "17".into(), b.into(), "KANPUS").is_err());
+            let err = check_owner(&mut owners, "17".into(), b.into(), "KANPUS").unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("ID absensi 17 dipakai lintas unit")
+            );
         }
     }
 }
