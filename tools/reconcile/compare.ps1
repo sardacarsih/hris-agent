@@ -4,7 +4,10 @@
 # Exit 1 bila ada kategori yang harus ditinjau sebelum aktivasi.
 param([Parameter(Mandatory)][string]$Dir, [string]$Site = 'KANPUS')
 $ErrorActionPreference = 'Stop'
-function Read-Export([string]$Name) { @(Import-Csv -LiteralPath (Join-Path $Dir $Name) -Encoding utf8) }
+# sqlplus SPOOL starts the file with an empty line, which Import-Csv would take as the header.
+function Read-Export([string]$Name) {
+    @(Get-Content -LiteralPath (Join-Path $Dir $Name) -Encoding utf8 | Where-Object { $_ -ne '' } | ConvertFrom-Csv)
+}
 function New-Map { [hashtable]::new([StringComparer]::Ordinal) }
 $results = [Collections.Generic.List[object]]::new()
 function Add-Result($Category, $Day, $Id, $Detail) {
@@ -59,10 +62,12 @@ foreach ($m in Read-Export 'mysql.csv') {
     $mysql[$key].Add($m)
 }
 $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$rekap = Read-Export 'rekap.csv'
+# Rekap bulanan juga menulis hari tanpa JAM_MASUK ke MySQL, jadi baris itu bukan HANYA_MYSQL.
+foreach ($o in $rekap) { [void]$seen.Add("$($o.IDKARYAWAN)|$($o.TANGGAL)") }
 # Rekap harian hanya memuat baris dengan JAM_MASUK.
-foreach ($o in Read-Export 'rekap.csv' | Where-Object JAM_MASUK) {
+foreach ($o in $rekap | Where-Object JAM_MASUK) {
     $key = "$($o.IDKARYAWAN)|$($o.TANGGAL)"
-    [void]$seen.Add($key)
     $rows = $mysql[$key]
     if (!$rows) { Add-Result 'REKAP_BELUM' $o.TANGGAL $o.IDKARYAWAN ''; continue }
     if ($rows.Count -gt 1) { Add-Result 'REKAP_DUPLIKAT' $o.TANGGAL $o.IDKARYAWAN $rows.Count; continue }

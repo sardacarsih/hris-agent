@@ -96,7 +96,7 @@ pwsh -NoProfile -File tools/deploy/merge-env.ps1 -AgentDir D:\HRISAgent
 
 ## Rekonsiliasi awal
 
-Ekspor hanya-baca untuk hari aktivasi dan sehari sebelumnya ke satu folder terlindungi. Simpan nilai kolom apa adanya tanpa pemangkasan spasi.
+Ekspor hanya-baca untuk hari aktivasi dan sehari sebelumnya ke satu folder terlindungi. Simpan nilai kolom apa adanya tanpa pemangkasan spasi. Untuk ekspor Oracle lewat sqlplus, atur `NLS_LANG=AMERICAN_AMERICA.AL32UTF8` agar karakter seperti `’` pada nama tidak berubah.
 
 | Berkas | Sumber |
 |---|---|
