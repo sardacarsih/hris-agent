@@ -22,5 +22,6 @@ SELECT c.event_id,c.userid,c.checktime::timestamp,coalesce(c.checktype,''),c.ret
        EXISTS(SELECT 1 FROM hris_agent.attendance_outbox x
         WHERE x.operation<>'INSERT' AND x.status='FAILED'
         AND ((x.old_userid=c.userid AND x.old_checktime::date=c.event_day)
-          OR (x.userid=c.userid AND x.event_day=c.event_day))) AS correction
+          OR (x.userid=c.userid AND x.event_day=c.event_day))) AS correction,
+       c.available_at
 FROM claimed c ORDER BY c.event_id

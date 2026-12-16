@@ -257,10 +257,7 @@ impl<T: Office> Worker<'_, T> {
             })?
         };
         let committed = Utc::now();
-        let samples: Vec<_> = events
-            .iter()
-            .map(|e| (e.id, e.punch.at, e.created))
-            .collect();
+        let samples: Vec<_> = events.iter().map(|e| (e.id, e.created, e.ready)).collect();
         let mut written = Vec::new();
         let mut seen = HashSet::new();
         let mut duplicates = Vec::new();
@@ -310,12 +307,12 @@ impl<T: Office> Worker<'_, T> {
         }
         if !written.is_empty() {
             status.commit = Some(committed);
-            for (id, at, created) in samples {
+            // Measured from when the event became claimable, so requeued or late
+            // events don't report the hours since the tap itself.
+            for (id, created, ready) in samples {
                 if written.contains(&id) {
                     status.processing_ms = Some((committed - created).num_milliseconds());
-                    status.record(
-                        (committed.with_timezone(&wib()).naive_local() - at).num_milliseconds(),
-                    );
+                    status.record((committed - ready).num_milliseconds());
                 }
             }
         }

@@ -103,6 +103,16 @@ fn outcome(o: &str) -> (&'static str, Color32) {
         _ => ("Lainnya", GRAY),
     }
 }
+/// 180 ms, 1,2 dtk, 3 mnt 5 dtk, 2 jam 4 mnt.
+fn duration(ms: i64) -> String {
+    let s = ms.max(0) / 1000;
+    match ms.max(0) {
+        ms if ms < 1000 => format!("{ms} ms"),
+        ms if ms < 60_000 => format!("{},{} dtk", ms / 1000, ms % 1000 / 100),
+        _ if s < 3600 => format!("{} mnt {} dtk", s / 60, s % 60),
+        _ => format!("{} jam {} mnt", s / 3600, s % 3600 / 60),
+    }
+}
 fn wib_time(t: DateTime<Utc>) -> String {
     t.with_timezone(&wib()).format("%H:%M:%S").to_string()
 }
@@ -668,7 +678,7 @@ impl App {
                         ui.colored_label(if p.age()>5{RED}else{GRAY},format!("Tertua {} dtk",p.age()));
                     });
                     if let Some((median,tail))=p.percentiles(){
-                        ui.label(format!("Finger → MySQL   p50 {median} ms   p95 {tail} ms    ·    Event → commit terakhir {} ms",p.processing_ms.unwrap_or_default()));
+                        ui.label(format!("Woowtime ke MySQL   p50 {}   p95 {}    ·    Event ke commit terakhir {}",duration(median),duration(tail),duration(p.processing_ms.unwrap_or_default())));
                     }
                 }
             }
@@ -818,7 +828,7 @@ impl App {
                                 "MySQL hrisdb",
                                 health(s.mysql),
                                 match (s.p50, s.p95) {
-                                    (Some(a), Some(b)) => format!("Finger ke MySQL p50 {a} ms · p95 {b} ms"),
+                                    (Some(a), Some(b)) => format!("Woowtime ke MySQL p50 {} · p95 {}", duration(a), duration(b)),
                                     _ => "Belum ada kiriman".into(),
                                 },
                             ),
@@ -1238,6 +1248,14 @@ mod tests {
             service_line(Some(ServiceState::Stopped), Some(&snap), now).1,
             "Service berhenti"
         );
+    }
+    #[test]
+    fn durations_read_in_human_units() {
+        assert_eq!(duration(180), "180 ms");
+        assert_eq!(duration(1_250), "1,2 dtk");
+        assert_eq!(duration(185_000), "3 mnt 5 dtk");
+        assert_eq!(duration(28_947_395), "8 jam 2 mnt");
+        assert_eq!(duration(-5), "0 ms");
     }
     #[test]
     fn log_lines_are_condensed() {
