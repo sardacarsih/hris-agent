@@ -174,17 +174,25 @@ fn batch_len(rows: &[Summary], packet: usize) -> Result<usize> {
     ensure!(count > 0, "Rekap melebihi max_allowed_packet");
     Ok(count)
 }
+// Sundays are left alone: office.sql never rebuilds them, and another process
+// fills them with "Libur Minggu" rows that the mobile app shows.
 fn period_filter(q: &mut QueryBuilder<MySql>, plan: &Plan, native: bool) {
     q.push(" WHERE IDDATA='KANPUS' AND TANGGAL ");
     if native {
         q.push(">= ")
             .push_bind(plan.start)
             .push(" AND TANGGAL < ")
-            .push_bind(plan.end.succ_opt().unwrap());
+            .push_bind(plan.end.succ_opt().unwrap())
+            .push(" AND DAYOFWEEK(TANGGAL)<>1");
     } else {
         q.push("IN (");
         let mut days = q.separated(",");
-        for d in plan.start.iter_days().take_while(|d| *d <= plan.end) {
+        for d in plan
+            .start
+            .iter_days()
+            .take_while(|d| *d <= plan.end)
+            .filter(|d| d.weekday() != chrono::Weekday::Sun)
+        {
             days.push_bind(d.format("%d-%m-%Y").to_string());
         }
         q.push(")");
@@ -359,11 +367,12 @@ mod tests {
     }
     #[test]
     fn calendar_filters() -> Result<()> {
+        // Days in the month minus Sundays.
         for (date, n) in [
-            ("2024-02-01", 29),
-            ("2026-02-01", 28),
-            ("2026-12-31", 31),
-            ("2025-04-01", 30),
+            ("2024-02-01", 25),
+            ("2026-02-01", 24),
+            ("2026-12-31", 27),
+            ("2025-04-01", 26),
         ] {
             let plan = Plan::month(Mode::Monthly, "", date.parse()?);
             for native in [true, false] {
@@ -372,6 +381,7 @@ mod tests {
                 assert_eq!(q.sql().matches('?').count(), if native { 2 } else { n });
                 assert!(q.sql().contains("IDDATA='KANPUS'"));
                 assert!(!q.sql().contains("STR_TO_DATE"));
+                assert_eq!(native, q.sql().contains("DAYOFWEEK(TANGGAL)<>1"));
             }
         }
         Ok(())
