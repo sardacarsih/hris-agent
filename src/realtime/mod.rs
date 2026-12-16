@@ -343,10 +343,7 @@ fn monthly(cfg: &Config, opts: &Settings, stop: &Receiver<()>, panel: &Shared) -
                     p.message = out.message;
                     p.warning = None;
                 }
-                Err(_) => {
-                    panel.lock().unwrap().warning =
-                        Some("Bulanan tertunda, periksa antrean dan tujuan".into())
-                }
+                Err(e) => panel.lock().unwrap().warning = Some(format!("Bulanan gagal: {e:#}")),
             }
             if stopped(stop, Duration::ZERO) {
                 return Ok(());
