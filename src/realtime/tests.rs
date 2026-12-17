@@ -472,12 +472,17 @@ fn integration(base: &Config, agent: &str, url: &str, admin: &sqlx::PgPool) -> R
 fn activity_feed_groups_by_id_and_keeps_newest_fifty() {
     let mut p = Panel::default();
     let t = Utc::now();
-    p.feed(t, "PUBLISHED", ["3000031", "3000031", "1100131"]);
+    let names = HashMap::from([("3000031".to_string(), "Budi".to_string())]);
+    p.feed(t, "PUBLISHED", ["3000031", "3000031", "1100131"], &names);
     assert_eq!(p.recent.len(), 2);
     assert_eq!((p.recent[1].id.as_str(), p.recent[1].taps), ("3000031", 2));
+    assert_eq!(
+        (p.recent[1].name.as_str(), p.recent[0].name.as_str()),
+        ("Budi", "")
+    );
     assert_eq!(p.recent[0].outcome, "PUBLISHED");
     for i in 0..60 {
-        p.feed(t, "UNCHANGED", [i.to_string().as_str()]);
+        p.feed(t, "UNCHANGED", [i.to_string().as_str()], &names);
     }
     assert_eq!(p.recent.len(), RECENT);
     assert_eq!(p.recent[0].id, "59");
@@ -494,7 +499,7 @@ fn snapshot_round_trips_through_status_file() -> Result<()> {
         ..Default::default()
     };
     daily.record(180);
-    daily.feed(Utc::now(), "PUBLISHED", ["3000031"]);
+    daily.feed(Utc::now(), "PUBLISHED", ["3000031"], &HashMap::new());
     daily.failed.push(Failure {
         id: "8000003".into(),
         name: "Jay CS Lt.3".into(),

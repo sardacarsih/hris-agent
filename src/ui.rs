@@ -1003,8 +1003,8 @@ impl App {
                         ui.label(label("Belum ada absensi yang diproses sejak service dimulai.", 13., GRAY));
                     }
                     ScrollArea::vertical().id_salt("recent").max_height(height).show(ui, |ui| {
-                        Grid::new("recent-grid").striped(true).num_columns(4).min_col_width(90.).show(ui, |ui| {
-                            for h in ["Jam (WIB)", "ID absen", "Tap", "Hasil"] {
+                        Grid::new("recent-grid").striped(true).num_columns(5).min_col_width(90.).show(ui, |ui| {
+                            for h in ["Jam (WIB)", "ID absen", "Nama", "Tap", "Hasil"] {
                                 ui.label(label(h, 12., TEAL).strong());
                             }
                             ui.end_row();
@@ -1012,6 +1012,7 @@ impl App {
                                 let (text, c) = outcome(&a.outcome);
                                 ui.label(wib_time(a.at));
                                 ui.label(&a.id);
+                                ui.label(if a.name.is_empty() { "—" } else { &a.name });
                                 ui.label(a.taps.to_string());
                                 ui.colored_label(c, text);
                                 ui.end_row();
