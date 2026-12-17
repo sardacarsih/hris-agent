@@ -105,8 +105,18 @@ pub fn oracle(cfg: &Config) -> Result<Oracle> {
     })
 }
 
+// A few fixed bind counts keep Oracle from hard-parsing a new cursor for every batch size.
+fn padded(n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    [8, 32, 128, BATCH]
+        .into_iter()
+        .find(|&size| size >= n)
+        .unwrap_or(n)
+}
 fn id_names(ids: &[String]) -> Vec<String> {
-    (0..ids.len()).map(|i| format!("id{i}")).collect()
+    (0..padded(ids.len())).map(|i| format!("id{i}")).collect()
 }
 fn id_filter(column: &str, names: &[String]) -> String {
     if names.is_empty() {
@@ -117,10 +127,29 @@ fn id_filter(column: &str, names: &[String]) -> String {
         names.join(",:")
     )
 }
-fn id_binds<'a>(names: &'a [String], ids: &'a [String]) -> Vec<(&'a str, &'a dyn ToSql)> {
+/// A string bound as VARCHAR2. The driver binds `String` as NVARCHAR2, which makes
+/// Oracle wrap the VARCHAR2 column in SYS_OP_C2C and so ignore an index on it.
+struct Text<'a>(&'a str);
+impl ToSql for Text<'_> {
+    fn oratype(&self, _: &Connection) -> oracle::Result<oracle::sql_type::OracleType> {
+        // One buffer size for all short values keeps a single child cursor.
+        Ok(oracle::sql_type::OracleType::Varchar2(
+            self.0.len().max(128) as u32,
+        ))
+    }
+    fn to_sql(&self, val: &mut oracle::SqlValue) -> oracle::Result<()> {
+        ToSql::to_sql(&self.0, val)
+    }
+}
+fn texts(ids: &[String]) -> Vec<Text<'_>> {
+    ids.iter().map(|id| Text(id)).collect()
+}
+fn id_binds<'a>(names: &'a [String], ids: &'a [Text<'a>]) -> Vec<(&'a str, &'a dyn ToSql)> {
+    // Padding repeats the last ID; a duplicate in IN (...) matches no extra rows.
+    let fill = ids.iter().chain(std::iter::repeat(ids.last()).flatten());
     names
         .iter()
-        .zip(ids)
+        .zip(fill)
         .map(|(n, id)| (n.as_str(), id as &dyn ToSql))
         .collect()
 }
@@ -142,19 +171,20 @@ pub fn verify_unit(conn: &Oracle, plan: &Plan, rows: &[Punch]) -> Result<usize> 
 pub fn verify_ids(conn: &Oracle, plan: &Plan, ids: &[String]) -> Result<usize> {
     verify_owners(conn, plan, ids, false)
 }
-fn verify_owners(conn: &Oracle, plan: &Plan, ids: &[String], full: bool) -> Result<usize> {
+/// (ID, unit) rows of HRD_KARYAWAN for these IDs; an empty `ids` reads every row.
+fn owners(conn: &Oracle, plan: &Plan, ids: &[String]) -> Result<Vec<(String, String)>> {
     let (key, other) = if plan.mode.office() || plan.site == "FBNPAHLAWAN" {
         ("ABSENID", "NOABSEN")
     } else {
         ("NOABSEN", "ABSENID")
     };
     let has_other = conn.has("HRD_KARYAWAN", other)?;
-    let mut owners = HashMap::new();
-    // An empty scope explicitly requests a full integrity check.
-    let scope = if full { &[][..] } else { ids };
-    for chunk in scope.chunks(BATCH).chain(scope.is_empty().then_some(scope)) {
+    let mut owners = Vec::new();
+    let site = Text(&plan.site);
+    for chunk in ids.chunks(BATCH).chain(ids.is_empty().then_some(ids)) {
         let names = id_names(chunk);
-        let mut binds = id_binds(&names, chunk);
+        let values = texts(chunk);
+        let mut binds = id_binds(&names, &values);
         let select = |col: &str| {
             format!(
                 "SELECT TRIM(CAST({col} AS VARCHAR2(128))),TRIM(IDDATA)
@@ -164,11 +194,12 @@ fn verify_owners(conn: &Oracle, plan: &Plan, ids: &[String], full: bool) -> Resu
         };
         let mut sql = select(key);
         if has_other {
+            // The other column only counts for other units.
             sql.push_str(&format!(
                 " UNION ALL {} AND (TRIM(IDDATA) IS NULL OR TRIM(IDDATA) <> :site)",
                 select(other)
             ));
-            binds.push(("site", &plan.site));
+            binds.push(("site", &site));
         }
         metrics::record(1, 0, 0, 0);
         for record in conn
@@ -177,12 +208,19 @@ fn verify_owners(conn: &Oracle, plan: &Plan, ids: &[String], full: bool) -> Resu
         {
             let record = record?;
             metrics::record(0, 1, 0, 0);
-            let Some(id) = record.get::<_, Option<String>>(0)? else {
-                continue;
-            };
-            let unit = record.get::<_, Option<String>>(1)?.unwrap_or_default();
-            check_owner(&mut owners, id, unit, &plan.site)?;
+            if let Some(id) = record.get::<_, Option<String>>(0)? {
+                owners.push((id, record.get::<_, Option<String>>(1)?.unwrap_or_default()));
+            }
         }
+    }
+    Ok(owners)
+}
+fn verify_owners(conn: &Oracle, plan: &Plan, ids: &[String], full: bool) -> Result<usize> {
+    // An empty scope explicitly requests a full integrity check.
+    let scope = if full { &[][..] } else { ids };
+    let mut owners = HashMap::new();
+    for (id, unit) in self::owners(conn, plan, scope)? {
+        check_owner(&mut owners, id, unit, &plan.site)?;
     }
     let count = owners.values().filter(|v| **v == plan.site).count();
     ensure!(count > 0, "Unit tidak ditemukan di HRD_KARYAWAN");
@@ -206,41 +244,10 @@ pub fn invalid_owners(
     plan: &Plan,
     ids: &[String],
 ) -> Result<BTreeMap<String, &'static str>> {
-    let (key, other) = if plan.mode.office() || plan.site == "FBNPAHLAWAN" {
-        ("ABSENID", "NOABSEN")
-    } else {
-        ("NOABSEN", "ABSENID")
-    };
-    let has_other = conn.has("HRD_KARYAWAN", other)?;
-    let mut owners = Vec::new();
-    for chunk in ids.chunks(BATCH) {
-        let names = id_names(chunk);
-        let mut binds = id_binds(&names, chunk);
-        let select = |col: &str| {
-            format!(
-                "SELECT TRIM(CAST({col} AS VARCHAR2(128))),TRIM(IDDATA)
-            FROM HRD_KARYAWAN WHERE {col} IS NOT NULL {}",
-                id_filter(col, &names)
-            )
-        };
-        let mut sql = select(key);
-        if has_other {
-            // Same scope as verify_owners: the other column only counts for other units.
-            sql.push_str(&format!(
-                " UNION ALL {} AND (TRIM(IDDATA) IS NULL OR TRIM(IDDATA) <> :site)",
-                select(other)
-            ));
-            binds.push(("site", &plan.site));
-        }
-        metrics::record(1, 0, 0, 0);
-        for record in conn.query_named(&sql, &binds)? {
-            let record = record?;
-            if let Some(id) = record.get::<_, Option<String>>(0)? {
-                owners.push((id, record.get::<_, Option<String>>(1)?.unwrap_or_default()));
-            }
-        }
+    if ids.is_empty() {
+        return Ok(BTreeMap::new());
     }
-    Ok(invalid_from(&owners, ids, &plan.site))
+    Ok(invalid_from(&owners(conn, plan, ids)?, ids, &plan.site))
 }
 fn invalid_from(
     owners: &[(String, String)],
@@ -379,7 +386,7 @@ pub fn report_scope(conn: &Oracle, plan: &Plan, scope: Option<&[String]>) -> Res
             .query_as::<String>(
                 "SELECT ABSENID || '-' || :1 FROM HRD_KARYAWAN
             WHERE NONAKTIF='T' AND IDDATA=:2",
-                &[&plan.site, &plan.site],
+                &[&Text(&plan.site), &Text(&plan.site)],
             )?
             .collect::<oracle::Result<Vec<_>>>()?;
         metrics::record(0, roster.len(), 0, 0);
@@ -423,8 +430,10 @@ fn query_report(
     let (start, end) = plan.dates();
     let period = plan.period();
     let names = id_names(ids);
-    let mut binds = id_binds(&names, ids);
-    binds.push(("site", &plan.site));
+    let values = texts(ids);
+    let (site, start, end, period) = (Text(&plan.site), Text(&start), Text(&end), Text(&period));
+    let mut binds = id_binds(&names, &values);
+    binds.push(("site", &site));
     binds.push(("tglawal", &start));
     binds.push(("tglakhir", &end));
     let mut sql = template.to_owned();
@@ -526,6 +535,25 @@ mod tests {
         assert_eq!(unique[0].0.device, first.device);
         assert_eq!(affected(&rows), ["1", "2"]);
         Ok(())
+    }
+    #[test]
+    fn bind_counts_are_padded() {
+        for (n, size) in [
+            (0, 0),
+            (1, 8),
+            (8, 8),
+            (9, 32),
+            (129, BATCH),
+            (BATCH, BATCH),
+        ] {
+            assert_eq!(padded(n), size);
+        }
+        let ids = ["a", "b", "c"].map(String::from);
+        let names = id_names(&ids);
+        let values = texts(&ids);
+        let binds = id_binds(&names, &values);
+        assert_eq!(binds.len(), 8);
+        assert_eq!(id_filter("X", &names).matches(':').count(), 8);
     }
     #[test]
     fn complete_month_requires_each_employee_and_workday() -> Result<()> {

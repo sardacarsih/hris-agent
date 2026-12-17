@@ -199,8 +199,8 @@ impl<T: Office> Worker<'_, T> {
         db::check_mysql(self.cfg, Mode::Daily)?;
         self.status.lock().unwrap().mysql = Some(true);
         *phase = "ORACLE_INSERT";
+        // Claim ownership is checked once, before COMMIT; a lost claim here only rolls back.
         lease.check()?;
-        q.owns(token, &batch)?;
         if !raw.is_empty() {
             metrics::stage("oracle_insert");
             conn.insert(plan, &raw)?;
@@ -252,16 +252,20 @@ impl<T: Office> Worker<'_, T> {
         lease.check()?;
         let owner: HashMap<i64, String> =
             events.iter().map(|e| (e.id, e.punch.id.clone())).collect();
-        for (list, outcome) in [
-            (&written, "PUBLISHED"),
-            (&unchanged, "UNCHANGED"),
-            (&duplicates, "DUPLICATE"),
-            (&excluded, "EXCLUDED"),
-        ] {
-            q.finish(token, list, "DONE", outcome, 0)?;
-            events.retain(|e| !list.contains(&e.id));
-            self.store.queue_checkpoint(&q.stream, list, true)?;
-        }
+        q.finish_all(
+            token,
+            &[
+                (&written[..], "PUBLISHED"),
+                (&unchanged[..], "UNCHANGED"),
+                (&duplicates[..], "DUPLICATE"),
+                (&excluded[..], "EXCLUDED"),
+            ],
+            "DONE",
+            0,
+        )?;
+        let acked = ids(events);
+        events.clear();
+        self.store.queue_checkpoint(&q.stream, &acked, true)?;
         let mut status = self.status.lock().unwrap();
         status.warning = None;
         status.mysql = Some(true);

@@ -1,6 +1,6 @@
 [package]
 name = "hristrigger"
-version = "1.1.1-rc.1"
+version = "1.2.0"
 edition = "2024"
 
 [features]
@@ -25,5 +25,7 @@ tempfile = "3"
 windows-service = "0.8"
 
 [profile.release]
-opt-level = 2
+opt-level = 3
+lto = "thin"
+codegen-units = 1
 strip = true

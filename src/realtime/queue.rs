@@ -200,21 +200,33 @@ impl Queue {
         code: &str,
         delay: i32,
     ) -> Result<()> {
-        if ids.is_empty() {
+        self.finish_all(token, &[(ids, code)], state, delay)
+    }
+    /// One transaction for several outcome groups; all are acked or none.
+    pub fn finish_all(
+        &self,
+        token: &str,
+        groups: &[(&[i64], &str)],
+        state: &str,
+        delay: i32,
+    ) -> Result<()> {
+        if groups.iter().all(|(ids, _)| ids.is_empty()) {
             return Ok(());
         }
         db::timed(async {
             let mut tx = self.pool.begin().await?;
-            let updated=sqlx::query("UPDATE hris_agent.attendance_outbox SET status=$3,
+            for (ids, code) in groups.iter().filter(|(ids, _)| !ids.is_empty()) {
+                let updated=sqlx::query("UPDATE hris_agent.attendance_outbox SET status=$3,
                 retry_count=retry_count+CASE WHEN $3='RETRY' THEN 1 ELSE 0 END,
                 available_at=now()+($5::int * interval '1 second'),claim_token=NULL,claimed_at=NULL,
                 processed_at=CASE WHEN $3='DONE' THEN clock_timestamp() END,
                 outcome=CASE WHEN $3='DONE' THEN $4::text END,error_code=CASE WHEN $3<>'DONE' THEN $4::text END
               WHERE event_id=ANY($1) AND status='PROCESSING' AND claim_token=$2::text::uuid
                 AND claimed_at>now()-($6::int * interval '1 second')")
-               .bind(ids).bind(token).bind(state).bind(code).bind(delay).bind(self.settings.lease)
+               .bind(*ids).bind(token).bind(state).bind(*code).bind(delay).bind(self.settings.lease)
                .execute(&mut *tx).await?.rows_affected();
-            ensure!(updated == ids.len() as u64, "ACK ditolak, klaim berubah");
+                ensure!(updated == ids.len() as u64, "ACK ditolak, klaim berubah");
+            }
             tx.commit().await?;
             Ok(())
         })
