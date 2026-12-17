@@ -127,7 +127,24 @@ fn id_filter(column: &str, names: &[String]) -> String {
         names.join(",:")
     )
 }
-fn id_binds<'a>(names: &'a [String], ids: &'a [String]) -> Vec<(&'a str, &'a dyn ToSql)> {
+/// A string bound as VARCHAR2. The driver binds `String` as NVARCHAR2, which makes
+/// Oracle wrap the VARCHAR2 column in SYS_OP_C2C and so ignore an index on it.
+struct Text<'a>(&'a str);
+impl ToSql for Text<'_> {
+    fn oratype(&self, _: &Connection) -> oracle::Result<oracle::sql_type::OracleType> {
+        // One buffer size for all short values keeps a single child cursor.
+        Ok(oracle::sql_type::OracleType::Varchar2(
+            self.0.len().max(128) as u32,
+        ))
+    }
+    fn to_sql(&self, val: &mut oracle::SqlValue) -> oracle::Result<()> {
+        ToSql::to_sql(&self.0, val)
+    }
+}
+fn texts(ids: &[String]) -> Vec<Text<'_>> {
+    ids.iter().map(|id| Text(id)).collect()
+}
+fn id_binds<'a>(names: &'a [String], ids: &'a [Text<'a>]) -> Vec<(&'a str, &'a dyn ToSql)> {
     // Padding repeats the last ID; a duplicate in IN (...) matches no extra rows.
     let fill = ids.iter().chain(std::iter::repeat(ids.last()).flatten());
     names
@@ -163,9 +180,11 @@ fn owners(conn: &Oracle, plan: &Plan, ids: &[String]) -> Result<Vec<(String, Str
     };
     let has_other = conn.has("HRD_KARYAWAN", other)?;
     let mut owners = Vec::new();
+    let site = Text(&plan.site);
     for chunk in ids.chunks(BATCH).chain(ids.is_empty().then_some(ids)) {
         let names = id_names(chunk);
-        let mut binds = id_binds(&names, chunk);
+        let values = texts(chunk);
+        let mut binds = id_binds(&names, &values);
         let select = |col: &str| {
             format!(
                 "SELECT TRIM(CAST({col} AS VARCHAR2(128))),TRIM(IDDATA)
@@ -180,7 +199,7 @@ fn owners(conn: &Oracle, plan: &Plan, ids: &[String]) -> Result<Vec<(String, Str
                 " UNION ALL {} AND (TRIM(IDDATA) IS NULL OR TRIM(IDDATA) <> :site)",
                 select(other)
             ));
-            binds.push(("site", &plan.site));
+            binds.push(("site", &site));
         }
         metrics::record(1, 0, 0, 0);
         for record in conn
@@ -367,7 +386,7 @@ pub fn report_scope(conn: &Oracle, plan: &Plan, scope: Option<&[String]>) -> Res
             .query_as::<String>(
                 "SELECT ABSENID || '-' || :1 FROM HRD_KARYAWAN
             WHERE NONAKTIF='T' AND IDDATA=:2",
-                &[&plan.site, &plan.site],
+                &[&Text(&plan.site), &Text(&plan.site)],
             )?
             .collect::<oracle::Result<Vec<_>>>()?;
         metrics::record(0, roster.len(), 0, 0);
@@ -411,8 +430,10 @@ fn query_report(
     let (start, end) = plan.dates();
     let period = plan.period();
     let names = id_names(ids);
-    let mut binds = id_binds(&names, ids);
-    binds.push(("site", &plan.site));
+    let values = texts(ids);
+    let (site, start, end, period) = (Text(&plan.site), Text(&start), Text(&end), Text(&period));
+    let mut binds = id_binds(&names, &values);
+    binds.push(("site", &site));
     binds.push(("tglawal", &start));
     binds.push(("tglakhir", &end));
     let mut sql = template.to_owned();
@@ -529,7 +550,8 @@ mod tests {
         }
         let ids = ["a", "b", "c"].map(String::from);
         let names = id_names(&ids);
-        let binds = id_binds(&names, &ids);
+        let values = texts(&ids);
+        let binds = id_binds(&names, &values);
         assert_eq!(binds.len(), 8);
         assert_eq!(id_filter("X", &names).matches(':').count(), 8);
     }
