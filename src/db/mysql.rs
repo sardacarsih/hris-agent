@@ -21,6 +21,28 @@ async fn mysql(cfg: &Config, mode: Mode) -> Result<(PoolConnection<MySql>, Layou
         .acquire()
         .await
         .context("Gagal membuka MySQL. Periksa HRIS_MYSQL.")?;
+    // shortcut: a schema change on hrd_absensi is seen within 60 s; drop the entry on error if that matters.
+    static LAYOUTS: Mutex<Option<HashMap<String, (std::time::Instant, Layout)>>> = Mutex::new(None);
+    let key = state::hash(&url);
+    let cached = LAYOUTS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .get(&key)
+        .filter(|(at, _)| at.elapsed() < Duration::from_secs(60))
+        .map(|(_, layout)| *layout);
+    if let Some(layout) = cached {
+        return Ok((db, layout));
+    }
+    let layout = inspect(&mut db).await?;
+    LAYOUTS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(key, (std::time::Instant::now(), layout));
+    Ok((db, layout))
+}
+async fn inspect(db: &mut MySqlConnection) -> Result<Layout> {
     metrics::record(1, 0, 0, 0);
     let (engine,kind,packet):(String,String,u64)=sqlx::query_as(
         "SELECT CAST(t.ENGINE AS CHAR CHARACTER SET utf8mb4),
@@ -48,12 +70,11 @@ async fn mysql(cfg: &Config, mode: Mode) -> Result<(PoolConnection<MySql>, Layou
     .fetch_all(&mut *db)
     .await?;
     metrics::record(0, keys.len(), 0, 0);
-    let layout = Layout {
+    Ok(Layout {
         native,
         upsert: exact_key(&keys),
         packet: packet as usize,
-    };
-    Ok((db, layout))
+    })
 }
 fn exact_key(keys: &[(String, Option<String>, Option<u64>)]) -> bool {
     keys.len() == 3

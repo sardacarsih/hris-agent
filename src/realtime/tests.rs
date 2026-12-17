@@ -184,6 +184,18 @@ fn postgres_outbox() -> Result<()> {
     )?;
     let retry = q.claim()?;
     assert_eq!(retry.events.len(), 500);
+    // One group the claim no longer owns rolls back the whole ACK.
+    let stale = [&ids[250..], &[next.events[0].id]].concat();
+    assert!(
+        q.finish_all(
+            &retry.token,
+            &[(&ids[..250], "PUBLISHED"), (&stale, "UNCHANGED")],
+            "DONE",
+            0
+        )
+        .is_err()
+    );
+    assert_eq!(stats()?.processing, 500);
     q.finish(&retry.token, &ids, "DONE", "PUBLISHED", 0)?;
     let last = q.claim()?;
     assert_eq!(last.events.len(), 1);
