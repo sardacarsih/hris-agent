@@ -24,6 +24,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Known non-employee cards listed in `HRIS_IGNORE_IDS`.
+pub(super) fn ignore_ids(cfg: &Config) -> Vec<String> {
+    cfg.get("HRIS_IGNORE_IDS", "")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
 pub fn preflight(cfg: &Config) -> Result<()> {
     Queue::open(cfg)
         .map_err(|_| anyhow::anyhow!("Periksa koneksi, trigger, channel dan hak akses Woowtime"))?;
@@ -475,6 +484,17 @@ fn monitor(cfg: &Config, opts: &Settings, stop: &Receiver<()>, status: Shared) -
                     reconcile = now + Duration::from_secs(opts.reconcile);
                 }
                 if now >= cleanup {
+                    match worker.queue.review_ignored(&ignore_ids(cfg)) {
+                        Ok(0) => (),
+                        Ok(n) => {
+                            status.lock().unwrap().message =
+                                format!("{n} event lama dari HRIS_IGNORE_IDS ditandai REVIEWED")
+                        }
+                        Err(_) => {
+                            status.lock().unwrap().warning =
+                                Some("Gagal menutup event HRIS_IGNORE_IDS".into())
+                        }
+                    }
                     let local = Utc::now().with_timezone(&wib());
                     let key = format!("cleanup-{}", worker.queue.stream);
                     if local.time() >= NaiveTime::from_hms_opt(1, 0, 0).unwrap()

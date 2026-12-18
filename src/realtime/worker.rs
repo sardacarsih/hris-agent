@@ -170,10 +170,9 @@ impl<T: Office> Worker<'_, T> {
         let bad_names = woowtime_names(q, bad.keys().map(String::as_str));
         // Known non-employee cards (HRIS_IGNORE_IDS) are closed instead of held for review;
         // once HR registers the ID it is no longer INVALID_OWNER and imports normally.
-        let list = self.cfg.get("HRIS_IGNORE_IDS", "");
-        let ignore: HashSet<&str> = list.split(',').map(str::trim).collect();
+        let ignore: HashSet<String> = ignore_ids(self.cfg).into_iter().collect();
         let skip = |e: &&Event| {
-            bad.get(&e.punch.id) == Some(&db::INVALID_OWNER) && ignore.contains(e.punch.id.as_str())
+            bad.get(&e.punch.id) == Some(&db::INVALID_OWNER) && ignore.contains(&e.punch.id)
         };
         let ignored: Vec<_> = events.iter().filter(skip).map(|e| e.id).collect();
         if !ignored.is_empty() {

@@ -475,6 +475,25 @@ fn integration(base: &Config, agent: &str, url: &str, admin: &sqlx::PgPool) -> R
         .await?)
     })?;
     assert_eq!(ignored, [("DONE".into(), Some("IGNORED".into()))]);
+    // Listing 12000 later closes its held INVALID_OWNER backlog; DUPLICATE_OWNER stays.
+    let later = ["12000".to_string(), "12002".to_string()];
+    assert!(w.queue.review_ignored(&later)? > 0);
+    assert_eq!(w.queue.review_ignored(&later)?, 0);
+    let held: Vec<(String, String, Option<String>)> = db::timed(async {
+        Ok(sqlx::query_as(
+            "SELECT userid::text,status,outcome FROM hris_agent.attendance_outbox
+             WHERE userid::text IN ('12000','12002') GROUP BY 1,2,3 ORDER BY 1",
+        )
+        .fetch_all(admin)
+        .await?)
+    })?;
+    assert_eq!(
+        held,
+        [
+            ("12000".into(), "DONE".into(), Some("REVIEWED".into())),
+            ("12002".into(), "FAILED".into(), None)
+        ]
+    );
     assert!(!w.drain_one()?);
     Ok(())
 }
