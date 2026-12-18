@@ -59,7 +59,7 @@ flowchart LR
 
 | Mode | Interval | Rentang sumber | Hasil |
 |---|---:|---|---|
-| Kanpus harian | Trigger atau polling 1 detik | Tanggal event atau hari ini saat polling | Rekap MySQL untuk ID terdampak |
+| Kanpus harian | Trigger PostgreSQL (LISTEN) | Tanggal event | Rekap MySQL untuk ID terdampak |
 | Kanpus bulanan | 22.00 WIB dan tanggal 1 pukul 00.15 WIB | Bulan berjalan dan bulan sebelumnya | Penggantian rekap bulanan KANPUS di MySQL |
 | Kebun | 30 detik | Hari ini dan empat hari sebelumnya | Ekspor DAT, impor Oracle, lalu kirim rekap unit ke API |
 | Kirim dari klien | 5 menit | Hari ini dan kemarin | Unggah `lognewclient.dat` melalui kolom multipart `file` |
@@ -111,7 +111,7 @@ Setelah memeriksa koneksi staging, ubah `HRIS_LIVE=YES` dan buka ulang aplikasi.
 - **Mulai otomatis** mengaktifkan mode yang dipilih. Aktifkan harian dan bulanan secara terpisah. **Hentikan** membiarkan pekerjaan aktif selesai dan membatalkan pemeriksaan berikutnya.
 - **Kanpus harian** pada contoh baru memakai `HRIS_SYNC_MODE=trigger`. Gunakan executable dan skrip dari versi yang sama. Mulai `1.1.1-rc.1`, jalur ini diuji pada PostgreSQL 9.3.3 bawaan Woowtime dan 18.1. DBA memasang outbox terlebih dahulu di staging. Jalankan **Tes sumber** dalam mode baca untuk memeriksa pemasangan. Baca [panduan trigger, pemulihan dan rollback](docs/outbox.md).
 - `HRIS_OFFICE_SITE` (bawaan `KANPUS`) menentukan kode unit Kanpus: `HRD_FINGER.IDDATA`, karyawan yang diperiksa, rekap Oracle dan `hrd_absensi.IDDATA`. Lihat [cara mengganti unit](docs/database.md#kolom-hrd_fingeriddata).
-- Konfigurasi tanpa `HRIS_SYNC_MODE` memilih `polling`. Pemeriksaan harian membaca jendela 15 menit dan merekonsiliasi hari ini setiap lima menit. **Kebun** memeriksa isi saat jumlah berubah atau tiap lima menit. Klien dan server membaca isi sumber setiap siklus.
+- Kanpus harian hanya memakai trigger; mode `polling` sudah dihapus dan `HRIS_SYNC_MODE=polling` ditolak saat start. **Kebun** memeriksa isi saat jumlah berubah atau tiap lima menit. Klien dan server membaca isi sumber setiap siklus.
 - **Kanpus bulanan** memeriksa jadwal per 30 detik ketika pemantauan bulanan aktif. Tanggal 1 mencakup periode bulan sebelumnya. Saat mode trigger aktif, selesaikan antrean dan koreksi periode terkait terlebih dahulu. Lihat [bagian Bulanan](docs/alur-kanpus.md#bulanan).
 - **Impor ke Oracle saja** menyimpan catatan mentah. **Kirim rekap saja** menerbitkan hasil Oracle tanpa membaca ulang sumber. **Reset penghitung** menerima posisi sumber saat ini tanpa mengimpor data.
 
@@ -142,9 +142,7 @@ sc.exe delete HRISAgent
 
 ### Kinerja Kanpus
 
-Dalam mode trigger, notifikasi PostgreSQL membangunkan worker Rust. Worker mengambil maksimal 500 event per klaim, dan hanya rekap yang berubah yang ditulis ke MySQL. Event berstatus `FAILED` ditinjau melalui panel **Perlu ditinjau**. Lihat [Proses absensi Kanpus](docs/alur-kanpus.md#harian).
-
-Dalam mode polling, saat ada catatan baru di jendela harian, aplikasi memeriksa jumlah sumber dan membatasi rekap Oracle ke ID terdampak. Jika jumlah berbeda dari perkiraan, aplikasi membaca ulang seluruh hari. SQLite menyimpan cakupan ID untuk pemulihan. **Sinkron sekali** tetap membaca periode lengkap.
+Notifikasi PostgreSQL membangunkan worker Rust. Worker mengambil maksimal 500 event per klaim, dan hanya rekap yang berubah yang ditulis ke MySQL. Event berstatus `FAILED` ditinjau melalui panel **Perlu ditinjau**. Lihat [Proses absensi Kanpus](docs/alur-kanpus.md#harian).
 
 Oracle dan MySQL menerima maksimal 500 baris per batch. Penggantian bulanan di MySQL memerlukan daftar karyawan aktif dan tanggal lengkap selain Minggu. Aplikasi memeriksa hasil sebelum commit. Kolom `TANGGAL` dapat memakai tipe `DATE` atau teks konsisten `DD-MM-YYYY`.
 
@@ -156,13 +154,13 @@ Oracle harus menyediakan `HRD_KARYAWAN.IDDATA`. Kanpus dan FBNPAHLAWAN menggunak
 
 Impor Oracle melewati kombinasi ID dan waktu yang sudah ada dengan presisi satu detik. Penghapusan massal Oracle dinonaktifkan. **Biarkan `HRIS_REPLACE_MONTH=NO`** karena nilai `YES` memblokir impor bulanan. Pengaturan ini tidak membatalkan penggantian rekap bulanan di MySQL.
 
-Pada mode polling, jika koreksi menghilangkan ID, waktu, atau mesin yang sebelumnya terdeteksi pada Kanpus atau pada hari pemantauan Kebun yang sama, aplikasi memblokir siklus otomatis. Hentikan pemantauan, cocokkan catatan lama di Oracle dengan sumber, lalu jalankan **Sinkron sekali**.
+Pada pemantauan Kebun, jika koreksi menghilangkan ID, waktu, atau mesin yang sebelumnya terdeteksi pada hari yang sama, aplikasi memblokir siklus otomatis. Hentikan pemantauan, cocokkan catatan lama di Oracle dengan sumber, lalu jalankan **Sinkron sekali**.
 
 Gunakan satu komputer penulis per tujuan. Kunci Windows hanya mencegah dua proses HRIS Agent menulis bersamaan di komputer yang sama.
 
 ## Pemulihan
 
-Untuk **trigger Kanpus**, gunakan status outbox dan [prosedur pemulihan event](docs/outbox.md). Tombol **Pulihkan** di bawah menangani pekerjaan manual, polling, dan mode lain yang memakai tabel SQLite `pending`.
+Untuk **trigger Kanpus**, gunakan status outbox dan [prosedur pemulihan event](docs/outbox.md). Tombol **Pulihkan** di bawah menangani pekerjaan manual dan mode lain yang memakai tabel SQLite `pending`.
 
 Oracle melakukan commit sebelum publikasi MySQL atau API. Kegagalan publikasi dapat meninggalkan data yang sudah tersimpan di Oracle. Saat muncul **Tertunda**, buka mode dan unit yang ditunjukkan lalu periksa hasil di tujuan sebelum memilih tindakan.
 

@@ -15,7 +15,11 @@ fn lock_syntax_matches_postgres_version() {
 fn defaults_and_schedules() -> Result<()> {
     let cfg = Config::fixture(&[]);
     let opts = cfg.settings()?;
-    assert!(!opts.trigger);
+    assert!(
+        Config::fixture(&[("HRIS_SYNC_MODE", "polling")])
+            .settings()
+            .is_err()
+    );
     assert_eq!(
         [0, 1, 2, 3, 4, 5].map(|i| backoff(i, opts.retry_max)),
         [1, 2, 5, 10, 30, 30]

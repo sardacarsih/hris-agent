@@ -248,10 +248,8 @@ impl Monitor {
             check_config(&cfg)?;
             if mode == Mode::Monthly {
                 monthly(&cfg, &opts, &rx, &status)
-            } else if opts.trigger {
-                monitor(&cfg, &opts, &rx, status)
             } else {
-                poll(&cfg, &opts, &rx, &status)
+                monitor(&cfg, &opts, &rx, status)
             }
         });
         Ok(Self {
@@ -284,35 +282,6 @@ fn check_config(cfg: &Config) -> Result<()> {
 fn stopped(rx: &Receiver<()>, wait: Duration) -> bool {
     !matches!(rx.recv_timeout(wait), Err(RecvTimeoutError::Timeout))
 }
-fn poll(cfg: &Config, opts: &Settings, stop: &Receiver<()>, panel: &Shared) -> Result<()> {
-    loop {
-        let start = Instant::now();
-        check_config(cfg)?;
-        let plan = Plan::today(Mode::Daily, &cfg.office_site()?);
-        match engine::execute(cfg.clone(), &plan, Job::Poll, &|_| {}) {
-            Ok(out) => {
-                let mut p = panel.lock().unwrap();
-                p.warning = None;
-                if !out.rows.is_empty() || p.message.is_empty() {
-                    p.message = out.message;
-                }
-            }
-            Err(_) => {
-                if Store::open(&cfg.state_dir())?.pending(&plan)?.is_some() {
-                    anyhow::bail!("Kiriman Kanpus tertunda. Gunakan Pulihkan")
-                }
-                panel.lock().unwrap().warning =
-                    Some("Polling gagal, periksa koneksi dan sumber".into());
-            }
-        }
-        let interval = Duration::from_millis(opts.poll);
-        let wait = interval.checked_sub(start.elapsed()).unwrap_or(interval);
-        if stopped(stop, wait) {
-            return Ok(());
-        }
-    }
-}
-
 fn targets(day: NaiveDate, time: NaiveTime, opts: &Settings) -> Vec<(&'static str, NaiveDate)> {
     let mut jobs = vec![];
     if day.day() == 1 && time >= opts.previous {
@@ -330,11 +299,7 @@ fn monthly(cfg: &Config, opts: &Settings, stop: &Receiver<()>, panel: &Shared) -
     let base = Plan::today(Mode::Monthly, &site);
     let route = crate::state::route(cfg, &base).context("Konfigurasi bulanan belum lengkap")?;
     cfg.database("HRIS_POSTGRES", Mode::Monthly)?;
-    let queue = if opts.trigger {
-        Some(Queue::open(cfg).context("Verifikasi antrean harian gagal")?)
-    } else {
-        None
-    };
+    let queue = Queue::open(cfg).context("Verifikasi antrean harian gagal")?;
     loop {
         check_config(cfg)?;
         let now = Utc::now().with_timezone(&wib());
@@ -347,9 +312,7 @@ fn monthly(cfg: &Config, opts: &Settings, stop: &Receiver<()>, panel: &Shared) -
             if store.pending(&plan)?.is_some() {
                 anyhow::bail!("Kiriman Kanpus tertunda. Gunakan Pulihkan")
             }
-            if let Some(q) = &queue
-                && !q.month_clear(&plan).unwrap_or(false)
-            {
+            if !queue.month_clear(&plan).unwrap_or(false) {
                 panel.lock().unwrap().warning =
                     Some("Bulanan menunggu verifikasi antrean dan koreksi periode ini".into());
                 continue;
@@ -358,14 +321,12 @@ fn monthly(cfg: &Config, opts: &Settings, stop: &Receiver<()>, panel: &Shared) -
             match engine::execute(cfg.clone(), &plan, Job::Start, &|_| {}) {
                 Ok(mut out) => {
                     store.scheduled(&key, now.date_naive(), true)?;
-                    if let Some(q) = &queue {
-                        let ids: Vec<_> = out.skipped.iter().map(|f| f.id.as_str()).collect();
-                        // Names are cosmetic: a timeout must not fail a month that already published.
-                        let names =
-                            db::timed(async { Ok(q.names(&ids).await) }).unwrap_or_default();
-                        for f in &mut out.skipped {
-                            f.name = names.get(&f.id).cloned().unwrap_or_default();
-                        }
+                    let ids: Vec<_> = out.skipped.iter().map(|f| f.id.as_str()).collect();
+                    // Names are cosmetic: a timeout must not fail a month that already published.
+                    let names =
+                        db::timed(async { Ok(queue.names(&ids).await) }).unwrap_or_default();
+                    for f in &mut out.skipped {
+                        f.name = names.get(&f.id).cloned().unwrap_or_default();
                     }
                     let mut p = panel.lock().unwrap();
                     p.message = out.message;

@@ -312,7 +312,6 @@ fn restart_and_delivery_failure() -> Result<()> {
         plan: p.clone(),
         route: route.clone(),
         mark: Some(Mark {
-            window: None,
             day: date(),
             count: 1,
             digest: "source".into(),
@@ -389,7 +388,6 @@ fn recovery_phases_and_lock() -> Result<()> {
 #[test]
 fn reconciliation_window() {
     let mark = Mark {
-        window: None,
         day: date(),
         count: 5,
         digest: "test".into(),
@@ -445,43 +443,6 @@ fn pending_scope_survives_restart_and_legacy_entries() -> Result<()> {
             .affected
             .is_none()
     );
-    Ok(())
-}
-#[test]
-#[ignore = "requires tests/fixtures.ps1"]
-fn daily_poll_after_restart() -> Result<()> {
-    let _guard = WRITER_TEST.lock().unwrap();
-    let url = std::env::var("HRIS_FIXTURE_POSTGRES")?;
-    assert!(url.contains("@127.0.0.1:"));
-    let dir = tempfile::tempdir()?;
-    let cfg = Config::fixture(&[
-        ("HRIS_LIVE", "YES"),
-        ("TEST_STATE", dir.path().to_str().unwrap()),
-        ("HRIS_POSTGRES", &url),
-        ("HRIS_ORACLE_DSN", "fixture"),
-        ("HRIS_ORACLE_USER", "test"),
-        ("HRIS_MYSQL", "mysql://127.0.0.1:1/fixture"),
-    ]);
-    let plan = Plan::today(Mode::Daily, "KANPUS");
-    let route = state::route(&cfg, &plan)?;
-    engine::execute(cfg.clone(), &plan, Job::Reset, &|_| {})?;
-    let previous = Store::open(dir.path())?.mark(&plan, &route)?.unwrap();
-    assert_eq!(previous.count, 2);
-    let out = engine::execute(cfg.clone(), &plan, Job::Poll, &|_| {})?;
-    assert_eq!(out.message, "Belum ada perubahan");
-    let log = fs::read_to_string(dir.path().join("sync.log"))?;
-    assert!(log.contains(r#""stage":"window""#));
-    assert!(!log.contains("fixture") && !log.contains("postgresql://"));
-    let mut expired = previous;
-    expired.checked = 0;
-    expired.keys.insert("missing".into());
-    Store::open(dir.path())?.finish(&plan, &route, Some(&expired), false)?;
-    let failure = engine::execute(cfg, &plan, Job::Poll, &|_| {})
-        .err()
-        .unwrap();
-    assert!(format!("{failure:#}").contains("dihapus"));
-    let saved = Store::open(dir.path())?.mark(&plan, &route)?.unwrap();
-    assert_eq!(saved.checked, 0);
     Ok(())
 }
 #[test]

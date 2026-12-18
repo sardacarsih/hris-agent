@@ -73,7 +73,6 @@ pub(super) fn backoff(retries: i32, max: i32) -> i32 {
 impl Queue {
     pub fn open(cfg: &Config) -> Result<Self> {
         let settings = cfg.settings()?;
-        ensure!(settings.trigger, "Mode trigger tidak aktif");
         let url = cfg.database("HRIS_POSTGRES", Mode::Daily)?;
         db::timed(async {
             let pool=PgPoolOptions::new().max_connections(4).acquire_timeout(Duration::from_secs(8))

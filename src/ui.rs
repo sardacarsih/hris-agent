@@ -442,8 +442,7 @@ impl App {
                     opt.monthly.format("%H:%M"),
                     opt.previous.format("%H:%M")
                 ),
-                Ok(opt) if opt.trigger => "Trigger PostgreSQL · LISTEN".into(),
-                Ok(opt) => format!("Polling · {} ms", opt.poll),
+                Ok(_) => "Trigger PostgreSQL · LISTEN".into(),
                 Err(e) => e.to_string(),
             };
         }
@@ -839,12 +838,7 @@ impl App {
                 if let Some(w) = &p.warning {
                     callout(ui, w, RED);
                 }
-                if mode == Mode::Daily
-                    && self
-                        .snapshot
-                        .as_ref()
-                        .is_some_and(|cfg| cfg.settings().is_ok_and(|s| s.trigger))
-                {
+                if mode == Mode::Daily {
                     let n = &p.counts;
                     let health = |v| match v {
                         Some(true) => ("OK", TEAL),
@@ -951,10 +945,6 @@ impl App {
             .clone()
             .filter(|s| running && (now - s.updated).num_seconds() <= STALE_SECS);
         let (tone, headline) = service_line(self.sync.state, self.sync.snap.as_ref(), now);
-        let trigger = self
-            .snapshot
-            .as_ref()
-            .is_some_and(|c| c.settings().is_ok_and(|o| o.trigger));
         CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(22))
             .show(ctx, |ui| {
@@ -1040,10 +1030,10 @@ impl App {
                         [
                             (
                                 "Woowtime",
-                                match (trigger, s.listener) {
-                                    (false, _) => (TEAL, "Mode polling"),
-                                    (true, true) => (TEAL, "LISTEN aktif"),
-                                    (true, false) => (RED, "LISTEN terputus"),
+                                if s.listener {
+                                    (TEAL, "LISTEN aktif")
+                                } else {
+                                    (RED, "LISTEN terputus")
                                 },
                                 s.counts.last.map_or("Belum ada event".into(), |t| format!("Event terakhir {}", wib_time(t))),
                             ),
@@ -1436,12 +1426,7 @@ impl App {
             });
             if watch {
                 ui.label(label(self.schedule_label(plan.mode), 13., GRAY));
-                if plan.mode == Mode::Daily
-                    && self
-                        .snapshot
-                        .as_ref()
-                        .is_some_and(|c| c.settings().is_ok_and(|v| v.trigger))
-                {
+                if plan.mode == Mode::Daily {
                     ui.label(label(
                         "Proses antrean Woowtime, termasuk tanggal sebelumnya. Koreksi masuk pemeriksaan.",
                         13.,

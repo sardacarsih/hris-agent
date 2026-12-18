@@ -195,46 +195,6 @@ fn office_digest(rows: &[Punch]) -> String {
     }
     format!("{:x}", h.finalize())
 }
-fn window_start(p: &Plan, now: chrono::NaiveDateTime, minutes: i64) -> chrono::NaiveDateTime {
-    (now - chrono::Duration::minutes(minutes)).max(p.start.and_hms_opt(0, 0, 0).unwrap())
-}
-fn can_window(p: &Plan, old: &Mark, now: chrono::DateTime<Local>, seconds: u64) -> bool {
-    p.mode == Mode::Daily
-        && p.start == now.date_naive()
-        && old.window.is_some()
-        && old.day == now.date_naive()
-        && (0..seconds as i64).contains(&(now.timestamp() - old.checked))
-}
-fn merge_window(
-    rows: &mut Vec<Punch>,
-    old: &Mark,
-    start: chrono::NaiveDateTime,
-) -> Result<Option<Mark>> {
-    let mut window = std::collections::HashMap::with_capacity(rows.len());
-    rows.retain(|row| {
-        let key = row_key(row);
-        let new = !old.keys.contains(&key);
-        window.insert(key, row.at);
-        new
-    });
-    let before = old.window.as_ref().context("Posisi harian belum lengkap")?;
-    ensure!(
-        before
-            .iter()
-            .all(|(key, t)| *t < start || window.contains_key(key)),
-        "Catatan sumber berubah atau dihapus. Periksa Oracle lalu jalankan Sinkron sekali."
-    );
-    if rows.is_empty() {
-        return Ok(None);
-    }
-    let mut mark = old.clone();
-    mark.count += rows.len() as i64;
-    mark.keys.extend(window.keys().cloned());
-    mark.window = Some(window);
-    // Never postpone the full reconciliation by advancing checked on partial reads.
-    mark.digest.clear();
-    Ok(Some(mark))
-}
 fn fingerprint(rows: &[Punch]) -> Result<String> {
     let mut keys = rows
         .iter()
@@ -290,7 +250,7 @@ fn read_job(cfg: &Config, p: &Plan, job: Job) -> Result<Output> {
             let message = match mode {
                 Mode::Daily | Mode::Monthly => {
                     let server = db::server_time(cfg, mode)?;
-                    if mode == Mode::Daily && cfg.settings()?.trigger {
+                    if mode == Mode::Daily {
                         crate::realtime::preflight(cfg)?;
                         format!("Woowtime dan trigger terverifikasi · {server}")
                     } else {
@@ -402,38 +362,11 @@ impl Sync<'_> {
             None
         };
         (self.progress)("Membaca sumber".into());
-        if let Some(old) = &previous {
-            if matches!(mode, Mode::Monthly | Mode::Estate)
-                && old.can_skip(day, count(cfg, p)?, now)
-            {
-                return Ok(Output::status("Belum ada perubahan"));
-            }
-            if mode == Mode::Daily && can_window(p, old, clock, cfg.settings()?.reconcile) {
-                let start = window_start(p, clock.naive_local(), cfg.settings()?.lookback);
-                let mut rows = db::office_from(cfg, p, start)?;
-                let read = rows.len();
-                self.stage = "rekonsiliasi";
-                self.attempted = read as u64;
-                metrics::stage("window");
-                let mark = merge_window(&mut rows, old, start)?;
-                metrics::record(0, 0, 0, read - rows.len());
-                self.attempted = rows.len() as u64;
-                let Some(mark) = mark else {
-                    return Ok(Output::status("Belum ada perubahan"));
-                };
-                // A correction may have moved an older punch into this window.
-                // A count mismatch requires full verification before writing.
-                if count(cfg, p)? == mark.count {
-                    return self.deliver(Pending {
-                        plan: p.clone(),
-                        route,
-                        mark: Some(mark),
-                        affected: Some(db::affected(&rows)),
-                        stage: Stage::Prepared(rows),
-                    });
-                }
-                metrics::stage("source_full");
-            }
+        if let Some(old) = &previous
+            && matches!(mode, Mode::Monthly | Mode::Estate)
+            && old.can_skip(day, count(cfg, p)?, now)
+        {
+            return Ok(Output::status("Belum ada perubahan"));
         }
         let mut rows = read_source(cfg, p)?;
         metrics::stage("reconcile");
@@ -447,7 +380,6 @@ impl Sync<'_> {
             } else {
                 fingerprint(&rows)?
             },
-            window: None,
         };
         let unchanged = previous
             .as_ref()
@@ -458,15 +390,6 @@ impl Sync<'_> {
         if job != Import {
             self.stage = "rekonsiliasi";
             self.attempted = rows.len() as u64;
-            if mode == Mode::Daily {
-                let start = window_start(p, clock.naive_local(), cfg.settings()?.lookback);
-                mark.window = Some(
-                    rows.iter()
-                        .filter(|r| r.at >= start)
-                        .map(|r| (row_key(r), r.at))
-                        .collect(),
-                );
-            }
             reconcile(mode, &mut rows, &mut mark, previous.as_ref())?;
             metrics::record(
                 0,
@@ -771,13 +694,15 @@ mod tests {
         late.id = "new".into();
         rows.push(late);
         assert_ne!(corrected, fingerprint(&rows)?);
+        let mut changed = rows[1..3].to_vec();
+        changed[0].device = "new".into();
+        assert_ne!(office_digest(&changed), office_digest(&rows[1..3]));
         Ok(())
     }
     #[test]
     fn late_daily_rows_and_corrections() -> Result<()> {
         let mut rows = demo()?;
         let mut old = Mark {
-            window: None,
             day: rows[0].at.date(),
             count: 5,
             digest: String::new(),
@@ -794,48 +719,6 @@ mod tests {
         rows.push(late.clone());
         reconcile(Mode::Daily, &mut rows, &mut next, Some(&old))?;
         assert_eq!(rows, vec![late]);
-        Ok(())
-    }
-    #[test]
-    fn partial_read_preserves_older_keys_and_deadline() -> Result<()> {
-        let data = demo()?;
-        let clock = Local::now();
-        let plan = Plan::month(Mode::Daily, "KANPUS", data[0].at.date());
-        let boundary = plan.start.and_hms_opt(7, 0, 0).unwrap();
-        let old = Mark {
-            day: plan.start,
-            count: 2,
-            digest: office_digest(&data[..2]),
-            checked: clock.timestamp() - 299,
-            keys: data[..2].iter().map(row_key).collect(),
-            window: Some(data[..2].iter().map(|r| (row_key(r), r.at)).collect()),
-        };
-        assert!(can_window(&plan, &old, clock, 300));
-        let mut window = data[1..3].to_vec();
-        let next = merge_window(&mut window, &old, boundary)?.unwrap();
-        let mut unchanged = data[1..3].to_vec();
-        assert!(merge_window(&mut unchanged, &next, boundary)?.is_none());
-        assert_eq!(window, data[2..3]);
-        assert_eq!(next.count, 3);
-        assert!(next.keys.contains(&row_key(&data[0])));
-        assert!(!can_window(
-            &plan,
-            &next,
-            clock + chrono::Duration::seconds(1),
-            300
-        ));
-        let mut corrected = data[1..3].to_vec();
-        corrected[0].device = "other".into();
-        assert!(merge_window(&mut corrected, &next, boundary).is_err());
-        assert!(merge_window(&mut vec![], &next, boundary).is_err());
-        let mut changed = data[1..3].to_vec();
-        changed[0].device = "new".into();
-        assert_ne!(office_digest(&changed), office_digest(&data[1..3]));
-        let midnight = plan.start.and_hms_opt(0, 0, 0).unwrap();
-        assert_eq!(
-            window_start(&plan, midnight + chrono::Duration::minutes(5), 15),
-            midnight
-        );
         Ok(())
     }
     #[test]
