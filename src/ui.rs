@@ -18,14 +18,29 @@ use std::{
 use windows_service::service::ServiceState;
 
 const INK: Color32 = Color32::from_rgb(20, 42, 60);
-const NAV: Color32 = Color32::from_rgb(18, 40, 57);
+const NAV: Color32 = Color32::from_rgb(224, 231, 243);
+const NAV_HOVER: Color32 = Color32::from_rgb(210, 220, 237);
+const CARD: Color32 = Color32::from_rgb(250, 251, 255);
 const GRAY: Color32 = Color32::from_rgb(86, 108, 127);
 const TEAL: Color32 = Color32::from_rgb(0, 112, 100);
-const BG: Color32 = Color32::from_rgb(241, 246, 249);
-const RULE: Color32 = Color32::from_rgb(213, 224, 230);
+const BG: Color32 = Color32::from_rgb(233, 238, 248);
+const RULE: Color32 = Color32::from_rgb(216, 224, 238);
 const RED: Color32 = Color32::from_rgb(169, 53, 37);
 const WHITE: Color32 = Color32::WHITE;
 const AMBER: Color32 = Color32::from_rgb(176, 112, 0);
+/// Claymorphism: one soft, blue-tinted drop shadow under puffy rounded surfaces.
+const CLAY: Shadow = Shadow {
+    offset: [8, 12],
+    blur: 26,
+    spread: 0,
+    color: Color32::from_rgba_premultiplied(16, 20, 36, 64),
+};
+const CLAY_SMALL: Shadow = Shadow {
+    offset: [4, 6],
+    blur: 12,
+    spread: 0,
+    color: Color32::from_rgba_premultiplied(14, 18, 32, 52),
+};
 /// The service writes status every second; older than this means it is not responding.
 const STALE_SECS: i64 = 5;
 
@@ -130,7 +145,7 @@ fn failure_grid(
             ui.end_row();
             for f in list {
                 ui.label(&f.id);
-                ui.label(if f.name.is_empty() { "—" } else { &f.name });
+                ui.label(if f.name.is_empty() { "-" } else { &f.name });
                 ui.colored_label(tone, reason(&f.reason));
                 ui.label(f.events.to_string());
                 ui.label(f.last.format("%d-%m %H:%M").to_string());
@@ -196,23 +211,65 @@ pub struct App {
 }
 fn panel() -> Frame {
     Frame::new()
-        .fill(WHITE)
-        .stroke(Stroke::new(1.0_f32, RULE))
-        .corner_radius(9)
-        .inner_margin(16)
+        .fill(CARD)
+        // White rim reads as the lit top edge of a clay surface.
+        .stroke(Stroke::new(1.5_f32, WHITE))
+        .corner_radius(22)
+        .inner_margin(18)
+        .outer_margin(Margin {
+            right: 8,
+            bottom: 12,
+            ..Margin::ZERO
+        })
+        .shadow(CLAY)
 }
 fn label(t: impl Into<String>, size: f32, c: Color32) -> RichText {
     RichText::new(t).size(size).color(c)
 }
-fn button(ui: &mut Ui, text: &str, primary: bool) -> bool {
-    ui.add(
+fn button(ui: &mut Ui, text: &str, primary: bool) -> Response {
+    // Reserve a slot behind the button so its shadow is painted underneath it.
+    let slot = ui.painter().add(Shape::Noop);
+    let r = ui.add(
         Button::new(label(text, 14., if primary { WHITE } else { INK }).strong())
-            .min_size(vec2(0., 34.))
-            .fill(if primary { TEAL } else { WHITE })
-            .corner_radius(6)
-            .stroke(Stroke::new(1.0_f32, if primary { TEAL } else { RULE })),
-    )
-    .clicked()
+            .min_size(vec2(0., 36.))
+            .fill(if primary { TEAL } else { CARD })
+            .corner_radius(14)
+            .stroke(Stroke::new(
+                1.5_f32,
+                if primary {
+                    Color32::from_rgb(60, 160, 148)
+                } else {
+                    WHITE
+                },
+            )),
+    );
+    if ui.is_enabled() && !r.is_pointer_button_down_on() {
+        ui.painter()
+            .set(slot, CLAY_SMALL.as_shape(r.rect, CornerRadius::same(14)));
+    }
+    r
+}
+/// Small filled pill for the read/write mode, so it reads at a glance.
+fn badge(ui: &mut Ui, text: &str, fg: Color32) -> Response {
+    Frame::new()
+        .fill(fg.gamma_multiply(0.12))
+        .stroke(Stroke::new(1.0_f32, fg.gamma_multiply(0.5)))
+        .corner_radius(12)
+        .inner_margin(Margin::symmetric(10, 3))
+        .show(ui, |ui| ui.label(label(text, 12., fg).strong()))
+        .response
+}
+/// Tinted callout for warnings that need attention before acting.
+fn callout(ui: &mut Ui, text: &str, tone: Color32) {
+    Frame::new()
+        .fill(tone.gamma_multiply(0.08))
+        .stroke(Stroke::new(1.0_f32, tone.gamma_multiply(0.4)))
+        .corner_radius(14)
+        .inner_margin(12)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(label(text, 13., tone));
+        });
 }
 impl App {
     pub fn new(ctx: &Context) -> Self {
@@ -221,10 +278,39 @@ impl App {
             ..Default::default()
         };
         style.visuals.override_text_color = Some(INK);
-        style.visuals.selection.bg_fill = TEAL;
-        style.visuals.widgets.inactive.weak_bg_fill = WHITE;
+        style.visuals.selection.bg_fill = TEAL.gamma_multiply(0.35);
+        style.visuals.selection.stroke = Stroke::new(1.0_f32, TEAL);
+        style.visuals.hyperlink_color = TEAL;
+        style.visuals.panel_fill = BG;
+        style.visuals.window_fill = CARD;
+        style.visuals.window_stroke = Stroke::new(1.5_f32, WHITE);
+        style.visuals.window_corner_radius = CornerRadius::same(24);
+        style.visuals.window_shadow = CLAY;
+        style.visuals.popup_shadow = CLAY_SMALL;
+        style.visuals.menu_corner_radius = CornerRadius::same(16);
+        style.visuals.extreme_bg_color = WHITE;
+        style.visuals.faint_bg_color = BG;
+        let hover = Color32::from_rgb(230, 240, 238);
+        let w = &mut style.visuals.widgets;
+        for (v, fill) in [
+            (&mut w.inactive, CARD),
+            (&mut w.hovered, hover),
+            (&mut w.active, hover),
+            (&mut w.open, hover),
+        ] {
+            v.weak_bg_fill = fill;
+            v.bg_fill = fill;
+            v.corner_radius = CornerRadius::same(12);
+            v.bg_stroke = Stroke::new(1.0_f32, RULE);
+        }
+        // Keyboard focus and hover need a visible edge, not just a fill change.
+        w.hovered.bg_stroke = Stroke::new(1.0_f32, TEAL.gamma_multiply(0.6));
+        w.active.bg_stroke = Stroke::new(1.5_f32, TEAL);
+        w.noninteractive.bg_stroke = Stroke::new(1.0_f32, RULE);
+        w.noninteractive.corner_radius = CornerRadius::same(12);
         style.spacing.button_padding = vec2(12., 6.);
         style.spacing.item_spacing = vec2(8., 7.);
+        style.spacing.interact_size.y = 28.;
         style
             .text_styles
             .insert(TextStyle::Body, FontId::proportional(14.));
@@ -470,7 +556,7 @@ impl App {
                             WHITE,
                         );
                     }
-                    ui.label(label("HRIS Trigger", 21., WHITE).strong());
+                    ui.label(label("HRIS Trigger", 21., INK).strong());
                 });
                 ui.add_space(26.);
                 for mode in Mode::ALL {
@@ -484,7 +570,7 @@ impl App {
                                     "OPERASIONAL KEBUN"
                                 },
                                 11.,
-                                Color32::from_rgb(144, 180, 197),
+                                GRAY,
                             )
                             .strong(),
                         );
@@ -493,29 +579,27 @@ impl App {
                     let active = self.mode == mode;
                     let (r, response) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 39.), Sense::click());
-                    if active || response.hovered() {
-                        ui.painter().rect_filled(
-                            r,
-                            7,
-                            if active {
-                                TEAL
-                            } else {
-                                Color32::from_rgb(33, 64, 84)
-                            },
-                        );
+                    let r = r.shrink2(vec2(0., 2.));
+                    if active {
+                        ui.painter()
+                            .add(CLAY_SMALL.as_shape(r, CornerRadius::same(14)));
+                        ui.painter().rect_filled(r, 14, TEAL);
+                    } else if response.hovered() {
+                        ui.painter().rect_filled(r, 14, NAV_HOVER);
                     }
+                    let fg = if active { WHITE } else { INK };
                     ui.painter().text(
-                        r.left_center() + vec2(12., 0.),
+                        r.left_center() + vec2(14., 0.),
                         Align2::LEFT_CENTER,
                         mode.label(),
                         FontId::proportional(15.),
-                        WHITE,
+                        fg,
                     );
                     if self.watching(mode) {
                         ui.painter().circle_filled(
                             r.right_center() - vec2(14., 0.),
                             4.,
-                            Color32::LIGHT_GREEN,
+                            if active { WHITE } else { TEAL },
                         );
                     }
                     if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
@@ -527,13 +611,13 @@ impl App {
                     ui.label(label(
                         concat!("HRIS Trigger   /   ", env!("CARGO_PKG_VERSION")),
                         12.,
-                        Color32::LIGHT_GRAY,
+                        GRAY,
                     ));
                     ui.add_space(6.);
                     ui.label(label(
                         format!("{} pemantauan aktif", self.timers.len() + self.office.len()),
                         14.,
-                        WHITE,
+                        INK,
                     ));
                 });
             });
@@ -574,7 +658,7 @@ impl App {
                         }
                         ui.add_enabled_ui(!period.auto, |ui| {
                             ui.add(TextEdit::singleline(&mut period.start).desired_width(92.));
-                            ui.label("–");
+                            ui.label("s.d.");
                             ui.add(TextEdit::singleline(&mut period.end).desired_width(92.));
                         });
                     });
@@ -583,7 +667,7 @@ impl App {
                     ui.label(label(
                         match mode {
                             Mode::Daily => a,
-                            Mode::Monthly => format!("{a}  –  {b}"),
+                            Mode::Monthly => format!("{a} s.d. {b}"),
                             _ => "Hari ini dan kemarin".to_owned(),
                         },
                         14.,
@@ -603,26 +687,49 @@ impl App {
             ui.separator();
             ui.add_space(4.);
             ui.horizontal_wrapped(|ui| {
+                let locked = if !self.live {
+                    "Mode hanya baca. Atur HRIS_LIVE=YES di .env lalu buka ulang aplikasi."
+                } else if watching {
+                    "Hentikan pemantauan dulu."
+                } else {
+                    "Tunggu proses yang sedang berjalan."
+                };
                 ui.add_enabled_ui(idle, |ui| {
-                    if button(ui, "Pratinjau", !self.live) {
+                    if button(ui, "Pratinjau", !self.live)
+                        .on_hover_text("Baca data sumber tanpa mengubah apa pun")
+                        .clicked()
+                    {
                         self.request(Job::Preview, false)
                     }
-                    if button(ui, "Tes sumber", false) {
+                    if button(ui, "Tes sumber", false)
+                        .on_hover_text("Uji koneksi ke sumber absensi")
+                        .clicked()
+                    {
                         self.request(Job::Test, false)
                     }
-                    if mode != Mode::Client && button(ui, "Rekap", false) {
+                    if mode != Mode::Client
+                        && button(ui, "Rekap", false)
+                            .on_hover_text("Tampilkan rekap dari Oracle HRD")
+                            .clicked()
+                    {
                         self.request(Job::Report, false)
                     }
                 });
                 ui.add_enabled_ui(idle && self.live && !watching, |ui| {
-                    if button(ui, "Sinkron sekali", false) {
+                    if button(ui, "Sinkron sekali", false)
+                        .on_hover_text("Impor ke Oracle lalu kirim rekap, satu kali")
+                        .on_disabled_hover_text(locked)
+                        .clicked()
+                    {
                         self.request(Job::Start, false)
                     }
                 });
                 if watching {
-                    if button(ui, "Hentikan", true) {
+                    if button(ui, "Hentikan", true).clicked() {
                         self.timers.stop(mode);
-                        if let Some(m)=self.office.get_mut(&mode){m.stop();}
+                        if let Some(m) = self.office.get_mut(&mode) {
+                            m.stop();
+                        }
                         self.note(
                             "Pemantauan dihentikan. Proses yang sedang berjalan akan diselesaikan."
                                 .into(),
@@ -631,7 +738,11 @@ impl App {
                     }
                 } else {
                     ui.add_enabled_ui(idle && self.live, |ui| {
-                        if button(ui, "Mulai otomatis", true) {
+                        if button(ui, "Mulai otomatis", true)
+                            .on_hover_text("Sinkron berkala sampai dihentikan")
+                            .on_disabled_hover_text(locked)
+                            .clicked()
+                        {
                             self.request(Job::Start, true)
                         }
                     });
@@ -682,7 +793,7 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(
                         RED,
-                        format!("Tertunda · {} · {} – {}", p.site, p.start, p.end),
+                        format!("Tertunda · {} · {} s.d. {}", p.site, p.start, p.end),
                     );
                     if ui
                         .add_enabled(self.live && idle, Button::new("Pulihkan"))
@@ -702,28 +813,87 @@ impl App {
             {
                 ui.label(label(format!("Sinkronisasi terakhir · {time}"), 13., GRAY));
             }
-            if let Some(m)=self.office.get(&mode){
-                let p=m.panel.lock().unwrap();
-                if m.stopping{ui.label("Menunggu pekerjaan selesai…");}
-                if !p.message.is_empty(){ui.label(&p.message);}
-                if let Some(w)=&p.warning{ui.colored_label(RED,w);}
-                if mode==Mode::Daily && self.snapshot.as_ref().is_some_and(|cfg|cfg.settings().is_ok_and(|s|s.trigger)){
-                    let n=&p.counts;
-                    let health=|v|match v{Some(true)=>"OK",Some(false)=>"gagal",None=>"belum diuji"};
-                    let stamp=|t:Option<chrono::DateTime<chrono::Utc>>|t.map_or_else(||"—".to_string(),|v|v.with_timezone(&chrono::FixedOffset::east_opt(25200).unwrap()).format("%H:%M:%S%.3f").to_string());
-                    ui.separator();
-                    ui.horizontal_wrapped(|ui|{
-                        ui.colored_label(if p.listener{TEAL}else{RED},if p.listener{"● LISTEN aktif"}else{"● LISTEN belum terhubung"});
-                        ui.label(format!("Oracle {}   MySQL {}   Event {}   Commit {} WIB",health(p.oracle),health(p.mysql),stamp(n.last),stamp(p.commit)));
-                    });
-                    ui.horizontal_wrapped(|ui|{
-                        ui.label(format!("Menunggu {}   Diproses {}   Coba lagi {}   Selesai hari ini {}",n.pending,n.processing,n.retry,n.done));
-                        ui.colored_label(if n.failed>0{RED}else{GRAY},format!("Gagal {}",n.failed));
-                        ui.colored_label(if p.age()>5{RED}else{GRAY},format!("Tertua {} dtk",p.age()));
-                    });
-                    if let Some((median,tail))=p.percentiles(){
-                        ui.label(format!("Woowtime ke MySQL   p50 {}   p95 {}    ·    Event ke commit terakhir {}",duration(median),duration(tail),duration(p.processing_ms.unwrap_or_default())));
+            if let Some(m) = self.office.get(&mode) {
+                let p = m.panel.lock().unwrap();
+                if m.stopping {
+                    ui.label(label("Menunggu pekerjaan selesai…", 13., AMBER));
+                }
+                if !p.message.is_empty() {
+                    ui.label(label(&p.message, 13., GRAY));
+                }
+                if let Some(w) = &p.warning {
+                    callout(ui, w, RED);
+                }
+                if mode == Mode::Daily
+                    && self
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|cfg| cfg.settings().is_ok_and(|s| s.trigger))
+                {
+                    let n = &p.counts;
+                    let health = |v| match v {
+                        Some(true) => ("OK", TEAL),
+                        Some(false) => ("Gagal", RED),
+                        None => ("Belum diuji", GRAY),
+                    };
+                    let stamp = |t: Option<DateTime<Utc>>| {
+                        t.map_or_else(
+                            || "-".into(),
+                            |v| v.with_timezone(&wib()).format("%H:%M:%S%.3f").to_string(),
+                        )
+                    };
+                    let (oracle, oc) = health(p.oracle);
+                    let (mysql, mc) = health(p.mysql);
+                    let (listen, lc) = if p.listener {
+                        ("Aktif", TEAL)
+                    } else {
+                        ("Belum terhubung", RED)
+                    };
+                    let mut cells = vec![
+                        ("LISTEN", listen.to_string(), lc),
+                        ("Oracle", oracle.into(), oc),
+                        ("MySQL", mysql.into(), mc),
+                        ("Event terakhir", stamp(n.last), INK),
+                        ("Commit terakhir", stamp(p.commit), INK),
+                        ("Menunggu", n.pending.to_string(), INK),
+                        ("Diproses", n.processing.to_string(), INK),
+                        ("Coba lagi", n.retry.to_string(), INK),
+                        ("Selesai hari ini", n.done.to_string(), INK),
+                        (
+                            "Gagal",
+                            n.failed.to_string(),
+                            if n.failed > 0 { RED } else { INK },
+                        ),
+                        (
+                            "Tertua",
+                            format!("{} dtk", p.age()),
+                            if p.age() > 5 { RED } else { INK },
+                        ),
+                    ];
+                    if let Some((median, tail)) = p.percentiles() {
+                        cells.push(("Ke MySQL p50", duration(median), INK));
+                        cells.push(("Ke MySQL p95", duration(tail), INK));
+                        cells.push((
+                            "Event ke commit",
+                            duration(p.processing_ms.unwrap_or_default()),
+                            INK,
+                        ));
                     }
+                    ui.separator();
+                    Grid::new("trigger-stats")
+                        .num_columns(4)
+                        .spacing(vec2(28., 6.))
+                        .show(ui, |ui| {
+                            for (i, (name, value, c)) in cells.into_iter().enumerate() {
+                                ui.vertical(|ui| {
+                                    ui.label(label(name, 11., GRAY));
+                                    ui.label(label(value, 14., c).strong());
+                                });
+                                if i % 4 == 3 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
                 }
             }
             if let Some(t) = &self.task {
@@ -779,8 +949,7 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(label(concat!("v", env!("CARGO_PKG_VERSION")), 12., GRAY));
                         let (s, c) = if self.live { ("LIVE", RED) } else { ("HANYA BACA", TEAL) };
-                        ui.label(label(s, 13., c).strong())
-                            .on_hover_text("Atur HRIS_LIVE di .env lalu restart service");
+                        badge(ui, s, c).on_hover_text("Atur HRIS_LIVE di .env lalu restart service");
                     });
                 });
                 ui.label(label("Woowtime  /  Oracle HRD  /  MySQL hrisdb  ·  Windows service", 13., GRAY));
@@ -799,7 +968,7 @@ impl App {
                                     ("Hentikan service", false)
                                 };
                                 let enabled = (stopped && self.live) || running;
-                                if ui.add_enabled_ui(enabled, |ui| button(ui, text, start)).inner {
+                                if ui.add_enabled_ui(enabled, |ui| button(ui, text, start)).inner.clicked() {
                                     match service::control(start) {
                                         Ok(()) => self.note(format!("{text} diminta"), false),
                                         Err(e) => self.note(
@@ -847,9 +1016,9 @@ impl App {
                 let cards = snap.as_ref().map_or_else(
                     || {
                         [
-                            ("Woowtime", (GRAY, "—"), String::new()),
-                            ("Oracle HRD", (GRAY, "—"), String::new()),
-                            ("MySQL hrisdb", (GRAY, "—"), String::new()),
+                            ("Woowtime", (GRAY, "-"), String::new()),
+                            ("Oracle HRD", (GRAY, "-"), String::new()),
+                            ("MySQL hrisdb", (GRAY, "-"), String::new()),
                         ]
                     },
                     |s| {
@@ -898,7 +1067,7 @@ impl App {
                     ui.set_width(ui.available_width());
                     let n = snap.as_ref().map(|s| (&s.counts, s.age));
                     let queued = n.map(|(c, _)| c.pending + c.retry + c.processing);
-                    let num = |v: Option<i64>| v.map_or("—".to_string(), |v| v.to_string());
+                    let num = |v: Option<i64>| v.map_or("-".to_string(), |v| v.to_string());
                     ui.columns(4, |cols| {
                         let stat = |ui: &mut Ui, title: &str, value: String, c: Color32, sub: String| {
                             ui.label(label(title, 12., GRAY));
@@ -936,7 +1105,7 @@ impl App {
                             &mut cols[3],
                             "Bulanan berikutnya",
                             next.map_or(
-                                if enabled { "—" } else { "Tidak aktif" }.into(),
+                                if enabled { "-" } else { "Tidak aktif" }.into(),
                                 |t| t.format("%H:%M").to_string(),
                             ),
                             if enabled { INK } else { GRAY },
@@ -959,7 +1128,7 @@ impl App {
                     panel().show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
-                            ui.colored_label(RED, format!("Kiriman tertunda · {} · {} – {}", p.mode.label(), p.start, p.end));
+                            ui.colored_label(RED, format!("Kiriman tertunda · {} · {} s.d. {}", p.mode.label(), p.start, p.end));
                             let ok = self.live && stopped && self.task.is_none();
                             if ui.add_enabled(ok, Button::new("Pulihkan")).clicked() {
                                 self.confirm = Some((p.clone(), Job::Retry, false));
@@ -1013,7 +1182,7 @@ impl App {
                                 let (text, c) = outcome(&a.outcome);
                                 ui.label(wib_time(a.at));
                                 ui.label(&a.id);
-                                ui.label(if a.name.is_empty() { "—" } else { &a.name });
+                                ui.label(if a.name.is_empty() { "-" } else { &a.name });
                                 ui.label(a.taps.to_string());
                                 ui.colored_label(c, text);
                                 ui.end_row();
@@ -1207,7 +1376,7 @@ impl App {
                         } else {
                             ("Hanya baca", TEAL)
                         };
-                        ui.label(label(s, 14., c).strong())
+                        badge(ui, s, c)
                             .on_hover_text("Atur HRIS_LIVE di .env lalu buka ulang aplikasi");
                     });
                 });
@@ -1219,42 +1388,79 @@ impl App {
             });
     }
     fn dialog(&mut self, ctx: &Context) {
-        if let Some((plan, job, watch)) = self.confirm.clone() {
-            egui::Modal::new(Id::new("confirm")).show(ctx,|ui|{
-                ui.set_width(390.);
-                ui.heading("Konfirmasi sinkronisasi");
-                ui.label(format!("{}   /   {}",plan.mode.label(),plan.site));
-                let (a,b)=plan.dates();
-                ui.label(format!("Periode {a} – {b}"));
-                ui.label(match job{
-                    Job::Acknowledge=>"Tandai selesai tanpa mengirim ulang. Lanjutkan hanya setelah memverifikasi seluruh data di tujuan.",
-                    Job::Retry=>"Pulihkan pekerjaan tersimpan. Pastikan kiriman belum diterima agar tidak terkirim dua kali.",
-                    Job::Reset=>"Terima posisi sekarang tanpa mengimpor atau mengirim data.",
-                    Job::Import=>"Simpan data sumber di Oracle.",
-                    Job::Publish=>"Kirim rekap Oracle ke tujuan.",
-                    _=>plan.mode.route()
-                });
-                if watch{
-                    ui.label(self.schedule_label(plan.mode));
-                    if plan.mode==Mode::Daily && self.snapshot.as_ref().is_some_and(|c|c.settings().is_ok_and(|v|v.trigger)){
-                        ui.label("Proses antrean Woowtime, termasuk tanggal sebelumnya. Koreksi masuk pemeriksaan.");
-                    }
-                }
-                if plan.mode==Mode::Monthly && !matches!(job,Job::Import|Job::Reset|Job::Acknowledge){
-                    ui.colored_label(RED,"Rekap MySQL KANPUS pada periode ini akan diganti.");
-                }
-                ui.horizontal(|ui|{
-                    if button(ui,"Batal",false){self.confirm=None}
-                    if button(ui,"Lanjutkan",true){
-                        self.confirm=None;
-                        if watch && plan.mode.office(){self.start_office(plan.mode);}
-                        else{
-                            if watch{self.timers.start(plan.clone(),self.period().auto);}
-                            self.launch(plan,if watch{Job::Poll}else{job});
-                        }
-                    }
-                });
+        let Some((plan, job, watch)) = self.confirm.clone() else {
+            return;
+        };
+        let title = match job {
+            Job::Acknowledge => "Tandai sudah diterima?",
+            Job::Retry => "Pulihkan kiriman tertunda?",
+            Job::Reset => "Reset penghitung?",
+            Job::Import => "Impor ke Oracle?",
+            Job::Publish => "Kirim rekap?",
+            _ if watch => "Mulai pemantauan otomatis?",
+            _ => "Jalankan sinkronisasi?",
+        };
+        let modal = egui::Modal::new(Id::new("confirm")).show(ctx, |ui| {
+            ui.set_width(420.);
+            ui.label(label(title, 18., INK).strong());
+            ui.add_space(2.);
+            let (a, b) = plan.dates();
+            ui.label(label(
+                format!("{} / {} · Periode {a} s.d. {b}", plan.mode.label(), plan.site),
+                13.,
+                GRAY,
+            ));
+            ui.add_space(8.);
+            ui.label(match job {
+                Job::Acknowledge => "Tandai selesai tanpa mengirim ulang. Lanjutkan hanya setelah memverifikasi seluruh data di tujuan.",
+                Job::Retry => "Pulihkan pekerjaan tersimpan. Pastikan kiriman belum diterima agar tidak terkirim dua kali.",
+                Job::Reset => "Terima posisi sekarang tanpa mengimpor atau mengirim data.",
+                Job::Import => "Simpan data sumber di Oracle.",
+                Job::Publish => "Kirim rekap Oracle ke tujuan.",
+                _ => plan.mode.route(),
             });
+            if watch {
+                ui.label(label(self.schedule_label(plan.mode), 13., GRAY));
+                if plan.mode == Mode::Daily
+                    && self
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|c| c.settings().is_ok_and(|v| v.trigger))
+                {
+                    ui.label(label(
+                        "Proses antrean Woowtime, termasuk tanggal sebelumnya. Koreksi masuk pemeriksaan.",
+                        13.,
+                        GRAY,
+                    ));
+                }
+            }
+            if plan.mode == Mode::Monthly
+                && !matches!(job, Job::Import | Job::Reset | Job::Acknowledge)
+            {
+                ui.add_space(4.);
+                callout(ui, "Rekap MySQL KANPUS pada periode ini akan diganti.", RED);
+            }
+            ui.add_space(10.);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if button(ui, "Lanjutkan", true).clicked() {
+                    self.confirm = None;
+                    if watch && plan.mode.office() {
+                        self.start_office(plan.mode);
+                    } else {
+                        if watch {
+                            self.timers.start(plan.clone(), self.period().auto);
+                        }
+                        self.launch(plan, if watch { Job::Poll } else { job });
+                    }
+                }
+                if button(ui, "Batal", false).on_hover_text("Esc").clicked() {
+                    self.confirm = None
+                }
+            });
+        });
+        // Esc or a click outside cancels; never confirms.
+        if modal.should_close() {
+            self.confirm = None
         }
     }
 }
