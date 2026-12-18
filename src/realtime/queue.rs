@@ -280,6 +280,26 @@ impl Queue {
                 .rows_affected())
         })
     }
+    /// Closes the FAILED INVALID_OWNER backlog of cards in `HRIS_IGNORE_IDS` as REVIEWED,
+    /// so listing an ID also clears taps held before it was listed. `error_code` stays for audit.
+    pub fn review_ignored(&self, ids: &[String]) -> Result<u64> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        db::timed(async {
+            Ok(sqlx::query(
+                "UPDATE hris_agent.attendance_outbox
+                SET status='DONE',outcome='REVIEWED',processed_at=clock_timestamp()
+              WHERE status='FAILED' AND error_code=$1
+                AND coalesce(userid,old_userid)::text=ANY($2)",
+            )
+            .bind(db::INVALID_OWNER)
+            .bind(ids)
+            .execute(&self.pool)
+            .await?
+            .rows_affected())
+        })
+    }
     pub fn cleanup(&self) -> Result<u64> {
         db::timed(async {
             Ok(sqlx::query(
