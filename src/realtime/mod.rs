@@ -14,7 +14,7 @@ use queue::Queue;
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgListener;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -50,6 +50,9 @@ pub struct Counts {
 pub struct Activity {
     pub at: DateTime<Utc>,
     pub id: String,
+    /// From Oracle HRD, else Woowtime `userinfo`; empty when neither is readable.
+    #[serde(default)]
+    pub name: String,
     pub taps: usize,
     pub outcome: String,
 }
@@ -86,6 +89,7 @@ impl Panel {
         at: DateTime<Utc>,
         outcome: &str,
         ids: impl IntoIterator<Item = &'a str>,
+        names: &HashMap<String, String>,
     ) {
         let mut rows: Vec<Activity> = vec![];
         for id in ids {
@@ -94,6 +98,7 @@ impl Panel {
                 None => rows.push(Activity {
                     at,
                     id: id.into(),
+                    name: names.get(id).cloned().unwrap_or_default(),
                     taps: 1,
                     outcome: outcome.into(),
                 }),

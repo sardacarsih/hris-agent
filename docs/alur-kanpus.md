@@ -81,7 +81,7 @@ Target dari tap tercatat di Woowtime sampai data terbaca di MySQL: p50 ≤ 2 det
 | `PENDING` | Menunggu diproses |
 | `PROCESSING` | Sedang diklaim worker |
 | `RETRY` | Gangguan koneksi; dicoba lagi setelah 1, 2, 5, 10, lalu 30 detik |
-| `DONE` | Selesai. Outcome: `PUBLISHED` (ditulis ke MySQL), `UNCHANGED` (rekap sama), `DUPLICATE` (ID dan waktu yang sama muncul dua kali dalam satu batch), `EXCLUDED` (tidak menghasilkan baris rekap, misalnya hari Minggu atau karyawan nonaktif) atau `REVIEWED` (ditutup DBA setelah ditinjau) |
+| `DONE` | Selesai. Outcome: `PUBLISHED` (ditulis ke MySQL), `UNCHANGED` (rekap sama), `DUPLICATE` (ID dan waktu yang sama muncul dua kali dalam satu batch), `EXCLUDED` (tidak menghasilkan baris rekap, misalnya hari Minggu atau karyawan nonaktif), `IGNORED` (ID non-karyawan di `HRIS_IGNORE_IDS`) atau `REVIEWED` (ditutup DBA setelah ditinjau) |
 | `FAILED` | Perlu ditinjau. Kode error: `INVALID_OWNER` (bukan karyawan KANPUS atau lintas unit), `DUPLICATE_OWNER` (ID dipakai lebih dari satu baris KANPUS), `CORRECTION_REVIEW` (koreksi atau hapus tap di Woowtime), `INVALID_ROW` (data tap tidak valid) |
 
 Event `FAILED` tidak masuk Oracle. `CORRECTION_REVIEW` dan `INVALID_ROW` juga menahan job bulanan untuk periode yang sama sampai ditinjau DBA. `INVALID_OWNER` dan `DUPLICATE_OWNER` tidak menahan bulanan, karena job bulanan melewati tap ID tersebut sendiri. Event `DONE` dihapus otomatis setelah 30 hari.
@@ -162,7 +162,7 @@ Selama service berjalan, `hristrigger.exe` menampilkan **Sinkronisasi Kanpus**. 
 | **Bulanan berikutnya** | Jadwal run berikutnya, lalu hasil run terakhir (`Bulanan · …`) atau alasan gagalnya (`Bulanan gagal: …`, warna kuning) |
 | **Perlu ditinjau** | Maksimal 20 ID dengan event `FAILED`: ID absen, nama di Woowtime, alasan, jumlah event, dan tap terakhir |
 | **Dilewati bulanan** | ID yang tapnya dilewati run bulanan terakhir: ID absen, nama di Woowtime, alasan, jumlah tap, dan tap terakhir. Daftar ini kosong setelah service restart sampai run bulanan berikutnya; jumlahnya tetap tercatat di `state/sync.log` sebagai `lewati_id_tidak_valid` |
-| **Terakhir diproses** | 50 karyawan terakhir yang masuk MySQL |
+| **Terakhir diproses** | 50 karyawan terakhir yang masuk MySQL: jam, ID absen, nama (dari HRD, atau Woowtime bila tidak ada di HRD), jumlah tap, dan hasil |
 
 Alasan di **Perlu ditinjau**: `INVALID_OWNER` tampil sebagai "Bukan karyawan HRD", `DUPLICATE_OWNER` sebagai "ID ganda di HRD", `CORRECTION_REVIEW` sebagai "Koreksi/hapus tap", dan `INVALID_ROW` sebagai "Data tap tidak valid".
 
@@ -176,7 +176,7 @@ Alasan berhenti dan mulai service tercatat di `state/sync.log` dengan awalan `se
 
 | Gejala | Tindakan |
 |---|---|
-| **Perlu ditinjau**: "Bukan karyawan HRD" | Kartu non-karyawan boleh dibiarkan, karena tidak menahan bulanan. DBA dapat menandainya `REVIEWED` agar panel rapi. Untuk karyawan, HR mendaftarkan atau membetulkan ID-nya, lalu DBA mengantrekan ulang event INSERT-nya. Lihat [prosedur di outbox.md](outbox.md#pemulihan). |
+| **Perlu ditinjau**: "Bukan karyawan HRD" | Kartu non-karyawan boleh dibiarkan, karena tidak menahan bulanan. Agar tap berikutnya tidak muncul lagi, masukkan ID-nya ke `HRIS_IGNORE_IDS` di `.env` lalu restart service: event-nya ditutup `DONE` dengan outcome `IGNORED`. Jika ID itu kelak terdaftar di `HRD_KARYAWAN`, tapnya diproses normal. Event `FAILED` yang sudah ada ditandai `REVIEWED` sekali oleh DBA. Untuk karyawan, HR mendaftarkan atau membetulkan ID-nya, lalu DBA mengantrekan ulang event INSERT-nya. Lihat [prosedur di outbox.md](outbox.md#pemulihan). |
 | **Perlu ditinjau**: "ID ganda di HRD" | HR menyisakan satu baris `HRD_KARYAWAN` untuk ID itu: menghapus baris ganda, atau memberi ID baru ke orang lain. Setelah itu DBA mengantrekan ulang event INSERT-nya. Job bulanan berikutnya mengambil tapnya secara otomatis. |
 | **Perlu ditinjau**: "Koreksi/hapus tap" | Cocokkan Woowtime, Oracle dan MySQL untuk ID dan tanggal itu, lalu DBA menandai `REVIEWED`. Oracle tidak pernah dihapus otomatis. |
 | `Bulanan menunggu verifikasi antrean dan koreksi periode ini` | Masih ada koreksi tap, data tap tidak valid, atau event yang belum selesai di bulan itu. Tinjau "Koreksi/hapus tap" dan "Data tap tidak valid" di **Perlu ditinjau**. |

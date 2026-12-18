@@ -167,8 +167,26 @@ impl<T: Office> Worker<'_, T> {
         keys.sort_unstable();
         keys.dedup();
         let bad = conn.invalid(plan, &keys)?;
+        let bad_names = woowtime_names(q, bad.keys().map(String::as_str));
+        // Known non-employee cards (HRIS_IGNORE_IDS) are closed instead of held for review;
+        // once HR registers the ID it is no longer INVALID_OWNER and imports normally.
+        let list = self.cfg.get("HRIS_IGNORE_IDS", "");
+        let ignore: HashSet<&str> = list.split(',').map(str::trim).collect();
+        let skip = |e: &&Event| {
+            bad.get(&e.punch.id) == Some(&db::INVALID_OWNER) && ignore.contains(e.punch.id.as_str())
+        };
+        let ignored: Vec<_> = events.iter().filter(skip).map(|e| e.id).collect();
+        if !ignored.is_empty() {
+            q.finish(token, &ignored, "DONE", "IGNORED", 0)?;
+            self.status.lock().unwrap().feed(
+                Utc::now(),
+                "IGNORED",
+                events.iter().filter(skip).map(|e| e.punch.id.as_str()),
+                &bad_names,
+            );
+        }
         for code in [db::INVALID_OWNER, db::DUPLICATE_OWNER] {
-            let held = |e: &&Event| bad.get(&e.punch.id) == Some(&code);
+            let held = |e: &&Event| bad.get(&e.punch.id) == Some(&code) && !skip(e);
             let failed: Vec<_> = events.iter().filter(held).map(|e| e.id).collect();
             if failed.is_empty() {
                 continue;
@@ -178,6 +196,7 @@ impl<T: Office> Worker<'_, T> {
                 Utc::now(),
                 code,
                 events.iter().filter(held).map(|e| e.punch.id.as_str()),
+                &bad_names,
             );
         }
         events.retain(|e| !bad.contains_key(&e.punch.id));
@@ -264,6 +283,21 @@ impl<T: Office> Worker<'_, T> {
             0,
         )?;
         let acked = ids(events);
+        let mut names: HashMap<String, String> = summary
+            .iter()
+            .filter_map(|r| {
+                Some((
+                    r.absenid.strip_suffix("-KANPUS")?.to_owned(),
+                    r.nama.clone(),
+                ))
+            })
+            .collect();
+        let missing: HashSet<&str> = owner
+            .values()
+            .map(String::as_str)
+            .filter(|id| !names.contains_key(*id))
+            .collect();
+        names.extend(woowtime_names(q, missing));
         events.clear();
         self.store.queue_checkpoint(&q.stream, &acked, true)?;
         let mut status = self.status.lock().unwrap();
@@ -280,6 +314,7 @@ impl<T: Office> Worker<'_, T> {
                 outcome,
                 list.iter()
                     .filter_map(|id| owner.get(id).map(String::as_str)),
+                &names,
             );
         }
         if !written.is_empty() {
@@ -295,4 +330,15 @@ impl<T: Office> Worker<'_, T> {
         }
         Ok(())
     }
+}
+/// Display names for the status panel; best effort, never fails the batch.
+fn woowtime_names<'a>(
+    q: &Queue,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> HashMap<String, String> {
+    let ids: Vec<&str> = ids.into_iter().collect();
+    if ids.is_empty() {
+        return HashMap::new();
+    }
+    db::timed(async { Ok(q.names(&ids).await) }).unwrap_or_default()
 }
