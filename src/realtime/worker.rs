@@ -158,6 +158,7 @@ impl<T: Office> Worker<'_, T> {
         if events.is_empty() {
             return Ok(());
         }
+        let devices = woowtime_devices(q, events);
         *phase = "ORACLE_IDS";
         metrics::stage("oracle_ids");
         if self.oracle.as_ref().is_none_or(|conn| !conn.healthy()) {
@@ -182,7 +183,10 @@ impl<T: Office> Worker<'_, T> {
             self.status.lock().unwrap().feed(
                 Utc::now(),
                 "IGNORED",
-                events.iter().filter(skip).map(|e| e.punch.id.as_str()),
+                events
+                    .iter()
+                    .filter(skip)
+                    .map(|e| tap(&devices, e.id, &e.punch.id)),
                 &bad_names,
             );
         }
@@ -196,7 +200,10 @@ impl<T: Office> Worker<'_, T> {
             self.status.lock().unwrap().feed(
                 Utc::now(),
                 code,
-                events.iter().filter(held).map(|e| e.punch.id.as_str()),
+                events
+                    .iter()
+                    .filter(held)
+                    .map(|e| tap(&devices, e.id, &e.punch.id)),
                 &bad_names,
             );
         }
@@ -310,7 +317,7 @@ impl<T: Office> Worker<'_, T> {
                 committed,
                 outcome,
                 list.iter()
-                    .filter_map(|id| owner.get(id).map(String::as_str)),
+                    .filter_map(|id| owner.get(id).map(|p| tap(&devices, *id, p))),
                 &names,
             );
         }
@@ -329,6 +336,34 @@ impl<T: Office> Worker<'_, T> {
     }
 }
 /// Display names for the status panel; best effort, never fails the batch.
+fn tap<'a>(
+    devices: &'a HashMap<i64, (String, String)>,
+    id: i64,
+    punch: &'a str,
+) -> (&'a str, &'a str, &'a str) {
+    let (m, f) = devices
+        .get(&id)
+        .map_or(("", ""), |(m, f)| (m.as_str(), f.as_str()));
+    (punch, m, f)
+}
+/// Event ID -> (machine, floor), best-effort like the names.
+fn woowtime_devices(q: &Queue, events: &[Event]) -> HashMap<i64, (String, String)> {
+    let taps: Vec<(&str, chrono::NaiveDateTime)> = events
+        .iter()
+        .map(|e| (e.punch.id.as_str(), e.punch.at))
+        .collect();
+    if taps.is_empty() {
+        return HashMap::new();
+    }
+    let found = db::timed(async { Ok(q.devices(&taps).await) }).unwrap_or_default();
+    events
+        .iter()
+        .filter_map(|e| {
+            let v = found.get(&(e.punch.id.clone(), e.punch.at))?;
+            Some((e.id, v.clone()))
+        })
+        .collect()
+}
 fn woowtime_names<'a>(
     q: &Queue,
     ids: impl IntoIterator<Item = &'a str>,

@@ -64,6 +64,11 @@ pub struct Activity {
     pub name: String,
     pub taps: usize,
     pub outcome: String,
+    /// Machine alias (else serial) and floor, ", "-joined when taps differ; empty when unknown.
+    #[serde(default)]
+    pub machine: String,
+    #[serde(default)]
+    pub floor: String,
 }
 const RECENT: usize = 50;
 /// FAILED outbox events of one punch ID, for review on the status screen.
@@ -97,21 +102,39 @@ impl Panel {
         &mut self,
         at: DateTime<Utc>,
         outcome: &str,
-        ids: impl IntoIterator<Item = &'a str>,
+        taps: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
         names: &HashMap<String, String>,
     ) {
-        let mut rows: Vec<Activity> = vec![];
-        for id in ids {
-            match rows.iter_mut().find(|a| a.id == id) {
-                Some(a) => a.taps += 1,
-                None => rows.push(Activity {
-                    at,
-                    id: id.into(),
-                    name: names.get(id).cloned().unwrap_or_default(),
-                    taps: 1,
-                    outcome: outcome.into(),
-                }),
+        fn add(list: &mut String, value: &str) {
+            if !value.is_empty() && !list.split(", ").any(|v| v == value) {
+                if !list.is_empty() {
+                    list.push_str(", ");
+                }
+                list.push_str(value);
             }
+        }
+        let mut rows: Vec<Activity> = vec![];
+        for (id, machine, floor) in taps {
+            let a = match rows.iter().position(|a| a.id == id) {
+                Some(i) => {
+                    rows[i].taps += 1;
+                    &mut rows[i]
+                }
+                None => {
+                    rows.push(Activity {
+                        at,
+                        id: id.into(),
+                        name: names.get(id).cloned().unwrap_or_default(),
+                        taps: 1,
+                        outcome: outcome.into(),
+                        machine: String::new(),
+                        floor: String::new(),
+                    });
+                    rows.last_mut().unwrap()
+                }
+            };
+            add(&mut a.machine, machine);
+            add(&mut a.floor, floor);
         }
         for a in rows {
             self.recent.push_front(a);
