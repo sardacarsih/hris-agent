@@ -62,6 +62,33 @@ Jalankan skrip berikut secara terpisah pada staging yang mewakili volume sebenar
 
 Jika statistik eksekusi Oracle belum dikumpulkan, uji SELECT di staging dengan hint `GATHER_PLAN_STATISTICS`. Skrip Oracle tidak menulis PLAN_TABLE. Tinjau biaya pemeriksaan duplikasi sebelum menjalankannya pada tabel besar. Pertimbangkan indeks ABSENID atau NOABSEN bersama IDDATA setelah memastikan jenis predikat cocok. Jangan membuat kunci unik sebelum memeriksa data historis dan aturan bisnis.
 
+## Kolom HRD_FINGER.IDDATA
+
+ID absen yang sama boleh dipakai di unit berbeda. Agar tapnya tidak tercampur, Agent menulis unit ke `HRD_FINGER.IDDATA`, dan rekap (`office.sql`, `fbn.sql`, `estate.sql`) hanya membaca tap dengan `IDDATA` unit itu atau `NULL`. Baris `NULL` adalah tap lama serta izin/cuti dari aplikasi HRD; baris itu tetap dihitung oleh setiap unit pemilik ID, seperti sebelumnya. Pemeriksaan duplikat sebelum insert juga per unit.
+
+Agent mengisi `IDDATA` saat menulis tap ke Oracle, bukan dari mesin. Nilainya adalah unit job:
+- Kanpus harian dan bulanan memakai `HRIS_OFFICE_SITE` dari `.env`, bawaannya `KANPUS`.
+- Kebun memakai site yang dipilih di layar.
+- Inbox memakai `KSKPKS`.
+
+Tap ID bersama di mesin unit lain dicatat untuk karyawan unit job yang memiliki ID itu.
+
+Mengganti `HRIS_OFFICE_SITE`:
+1. Selesaikan semua pekerjaan tertunda Kanpus. Selama masih ada, Agent menolak berjalan dengan pesan "Selesaikan pekerjaan tertunda unit …".
+2. Hentikan service.
+3. Ubah `.env`.
+4. Jalankan ulang service.
+
+Unit selain `KANPUS` dianggap tujuan baru. Posisi rekonsiliasi dan progres antrean dimulai dari awal, dan tap yang sudah masuk untuk unit lama tidak dipindahkan.
+
+Pasang kolom **sebelum** memasang Agent versi ini. Tanpa kolom, Agent berhenti dengan pesan "Kolom HRD_FINGER.IDDATA belum ada".
+
+```powershell
+sqlplus <pemilik>@//<host>:1521/<service> @tools/iddata/oracle.sql
+```
+
+Kolom boleh `NULL` tanpa default, jadi `ALTER TABLE` hanya mengubah metadata. Bagian 4 skrip menampilkan ID yang dipakai lebih dari satu unit; tap lama ID tersebut masih tercampur sampai DBA mengisi `IDDATA` barisnya. Rollback: hentikan Agent, pasang versi sebelumnya, lalu jalankan `tools/iddata/oracle_rollback.sql`.
+
 ## Indeks produksi
 
 EXPLAIN pada produksi 16-12-2026 dengan akun Agent:

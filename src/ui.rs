@@ -375,7 +375,18 @@ impl App {
         }
     }
     fn plan(&self) -> anyhow::Result<Plan> {
-        self.period().plan(self.mode, &self.site)
+        let site = if self.mode.office() {
+            self.office_site()?
+        } else {
+            self.site.clone()
+        };
+        self.period().plan(self.mode, &site)
+    }
+    fn office_site(&self) -> anyhow::Result<String> {
+        self.snapshot
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Konfigurasi .env belum terbaca"))?
+            .office_site()
     }
     fn request(&mut self, job: Job, watch: bool) {
         match self.plan() {
@@ -641,9 +652,13 @@ impl App {
                             });
                     });
                 } else {
-                    ui.label(
-                        label(if mode.office() { "KANPUS" } else { "KSKPKS" }, 14., TEAL).strong(),
-                    );
+                    let site = if mode.office() {
+                        self.office_site()
+                            .unwrap_or_else(|_| "HRIS_OFFICE_SITE?".into())
+                    } else {
+                        "KSKPKS".into()
+                    };
+                    ui.label(label(&site, 14., TEAL).strong());
                 }
                 if matches!(mode, Mode::Estate | Mode::Inbox) {
                     ui.add_enabled_ui(!watching, |ui| {
@@ -1438,7 +1453,11 @@ impl App {
                 && !matches!(job, Job::Import | Job::Reset | Job::Acknowledge)
             {
                 ui.add_space(4.);
-                callout(ui, "Rekap MySQL KANPUS pada periode ini akan diganti.", RED);
+                callout(
+                    ui,
+                    &format!("Rekap MySQL {} pada periode ini akan diganti.", plan.site),
+                    RED,
+                );
             }
             ui.add_space(10.);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

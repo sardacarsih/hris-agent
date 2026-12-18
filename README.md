@@ -110,6 +110,7 @@ Setelah memeriksa koneksi staging, ubah `HRIS_LIVE=YES` dan buka ulang aplikasi.
 
 - **Mulai otomatis** mengaktifkan mode yang dipilih. Aktifkan harian dan bulanan secara terpisah. **Hentikan** membiarkan pekerjaan aktif selesai dan membatalkan pemeriksaan berikutnya.
 - **Kanpus harian** pada contoh baru memakai `HRIS_SYNC_MODE=trigger`. Gunakan executable dan skrip dari versi yang sama. Mulai `1.1.1-rc.1`, jalur ini diuji pada PostgreSQL 9.3.3 bawaan Woowtime dan 18.1. DBA memasang outbox terlebih dahulu di staging. Jalankan **Tes sumber** dalam mode baca untuk memeriksa pemasangan. Baca [panduan trigger, pemulihan dan rollback](docs/outbox.md).
+- `HRIS_OFFICE_SITE` (bawaan `KANPUS`) menentukan kode unit Kanpus: `HRD_FINGER.IDDATA`, karyawan yang diperiksa, rekap Oracle dan `hrd_absensi.IDDATA`. Lihat [cara mengganti unit](docs/database.md#kolom-hrd_fingeriddata).
 - Konfigurasi tanpa `HRIS_SYNC_MODE` memilih `polling`. Pemeriksaan harian membaca jendela 15 menit dan merekonsiliasi hari ini setiap lima menit. **Kebun** memeriksa isi saat jumlah berubah atau tiap lima menit. Klien dan server membaca isi sumber setiap siklus.
 - **Kanpus bulanan** memeriksa jadwal per 30 detik ketika pemantauan bulanan aktif. Tanggal 1 mencakup periode bulan sebelumnya. Saat mode trigger aktif, selesaikan antrean dan koreksi periode terkait terlebih dahulu. Lihat [bagian Bulanan](docs/alur-kanpus.md#bulanan).
 - **Impor ke Oracle saja** menyimpan catatan mentah. **Kirim rekap saja** menerbitkan hasil Oracle tanpa membaca ulang sumber. **Reset penghitung** menerima posisi sumber saat ini tanpa mengimpor data.
@@ -151,7 +152,7 @@ Lihat [panduan optimasi database](docs/database.md) untuk inventarisasi indeks, 
 
 ### Perlindungan data
 
-Oracle harus menyediakan `HRD_KARYAWAN.IDDATA`. Kanpus dan FBNPAHLAWAN menggunakan `ABSENID`. Unit kebun lainnya menggunakan `NOABSEN`. Untuk unit kebun dan pemeriksaan manual, aplikasi menolak ID yang tidak terdaftar untuk unit aktif atau ambigu lintas unit. Kanpus mengikuti [aturan ID absen](docs/alur-kanpus.md#aturan-id-absen): setiap ID harus milik tepat satu karyawan KANPUS. ID yang melanggar menjadi `FAILED` di harian dan dilewati di bulanan, tanpa menghentikan karyawan lain.
+Oracle harus menyediakan `HRD_KARYAWAN.IDDATA`. Kanpus dan FBNPAHLAWAN menggunakan `ABSENID`. Unit kebun lainnya menggunakan `NOABSEN`. Untuk unit kebun dan pemeriksaan manual, aplikasi menolak ID yang tidak terdaftar untuk unit aktif. ID yang sama boleh dipakai unit lain: `HRD_FINGER.IDDATA` memisahkan tap per unit (jalankan `tools/iddata/oracle.sql` sebelum memasang versi ini, lihat [docs/database.md](docs/database.md#kolom-hrd_fingeriddata)). Kanpus mengikuti [aturan ID absen](docs/alur-kanpus.md#aturan-id-absen): setiap ID harus milik tepat satu karyawan KANPUS. ID yang melanggar menjadi `FAILED` di harian dan dilewati di bulanan, tanpa menghentikan karyawan lain.
 
 Impor Oracle melewati kombinasi ID dan waktu yang sudah ada dengan presisi satu detik. Penghapusan massal Oracle dinonaktifkan. **Biarkan `HRIS_REPLACE_MONTH=NO`** karena nilai `YES` memblokir impor bulanan. Pengaturan ini tidak membatalkan penggantian rekap bulanan di MySQL.
 

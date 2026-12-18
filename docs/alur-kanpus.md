@@ -139,14 +139,15 @@ Bulanan · 0 masuk Oracle · 4023 rekap dikirim · 202 tap dari 14 ID dilewati
 | Tepat satu baris KANPUS | Karyawan biasa | Diproses | Diproses |
 | Tidak ada di `HRD_KARYAWAN` | Kartu PJT, CS, visitor | `FAILED/INVALID_OWNER` | Tap dilewati |
 | Hanya terdaftar di unit lain | `NOABSEN` karyawan kebun | `FAILED/INVALID_OWNER` | Tap dilewati |
-| KANPUS dan unit lain sekaligus | ABSENID KANPUS = NOABSEN kebun | `FAILED/INVALID_OWNER` | Tap dilewati |
+| KANPUS dan unit lain sekaligus | ABSENID KANPUS = NOABSEN kebun | Diproses | Diproses |
 | Dua baris KANPUS atau lebih | Karyawan tercatat ganda, atau dua orang memakai ID yang sama | `FAILED/DUPLICATE_OWNER` | Tap dilewati |
 
 - Satu ID bermasalah tidak pernah membatalkan proses. Tapnya ditahan dan dicatat, sedangkan karyawan lain tetap diproses. Tap ID ganda tidak diproses, karena `office.sql` memasangkan tap yang sama ke setiap baris dengan ABSENID tersebut, sehingga bisa tercatat atas nama orang lain.
 - Job bulanan hanya memeriksa ID yang punya tap pada bulan itu. Duplikat di data master untuk ID yang tidak tap tidak menghalangi apa pun.
 - Karyawan yang tapnya dilewati tetap muncul di rekap sesuai roster `office.sql`, tetapi jam masuk dan pulangnya kosong selama tap itu belum ada di Oracle.
 - **Perbaikan dilakukan HR di `HRD_KARYAWAN`**: daftarkan ID baru, pindahkan ID ganda ke satu baris, atau kosongkan `NOABSEN` karyawan nonaktif yang bentrok. Setelah itu, job bulanan berikutnya otomatis mengambil tap tersebut.
-- Pemeriksaan penuh seluruh `HRD_KARYAWAN` tetap dipakai oleh **Periksa tujuan**, **Rekap** dan mode polling.
+- ID yang sama di unit lain sah. Tap ditulis dengan `HRD_FINGER.IDDATA` = unit, dan rekap hanya menghitung tap unitnya sendiri ditambah baris lama tanpa `IDDATA`.
+- Pemeriksaan seluruh karyawan unit tetap dipakai oleh **Periksa tujuan** dan **Rekap**. Mode polling harian hanya memeriksa ID yang punya tap.
 
 ## Layar status
 

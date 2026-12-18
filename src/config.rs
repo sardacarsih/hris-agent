@@ -63,6 +63,15 @@ impl Config {
             .iter()
             .all(|k| !self.get(k, "").trim().is_empty())
     }
+    /// Unit of the Kanpus jobs: HRD_FINGER.IDDATA, HRD_KARYAWAN scope and MySQL IDDATA.
+    pub fn office_site(&self) -> Result<String> {
+        let site = self.get("HRIS_OFFICE_SITE", "KANPUS").trim().to_uppercase();
+        anyhow::ensure!(
+            crate::model::office_site_ok(&site),
+            "HRIS_OFFICE_SITE tidak valid: {site}"
+        );
+        Ok(site)
+    }
     pub fn replace(&self) -> bool {
         self.get("HRIS_REPLACE_MONTH", "") == "YES"
     }

@@ -63,6 +63,11 @@ pub fn route(cfg: &Config, p: &Plan) -> Result<String> {
         let mut url = reqwest::Url::parse(&cfg.database("HRIS_MYSQL", p.mode)?)?;
         let _ = url.set_password(None);
         target.push(url.to_string());
+        // Another office unit is another destination: queue progress and marks of the
+        // old unit then no longer match. KANPUS keeps the route of earlier releases.
+        if p.site != "KANPUS" {
+            target.push(p.site.clone());
+        }
     } else {
         target.push(cfg.need(if p.mode == Mode::Client {
             "HRIS_UPLOAD_URL"
@@ -273,6 +278,19 @@ impl Store {
         Ok(text.map(|s| serde_json::from_str(&s)).transpose()?)
     }
     pub fn pending(&mut self, p: &Plan) -> Result<Option<Pending>> {
+        if p.mode.office() {
+            let dests: Vec<String> = self
+                .rt
+                .block_on(sqlx::query_scalar("SELECT dest FROM pending").fetch_all(&mut self.db))?;
+            if let Some(old) = dests
+                .iter()
+                .find(|d| *d != "upload" && *d != &p.site && !SITES.contains(&d.as_str()))
+            {
+                anyhow::bail!(
+                    "Selesaikan pekerjaan tertunda unit {old} sebelum mengganti HRIS_OFFICE_SITE"
+                );
+            }
+        }
         let text: Option<String> = self.rt.block_on(
             sqlx::query_scalar("SELECT work FROM pending WHERE dest=?")
                 .bind(group(p))

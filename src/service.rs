@@ -32,7 +32,11 @@ fn note(cfg: Option<&Config>, text: &str, failed: bool) {
     let dir = cfg.map_or_else(|| crate::config::beside("state"), Config::state_dir);
     let _ = state::log(
         &dir,
-        &Plan::today(Mode::Daily, ""),
+        &Plan::today(
+            Mode::Daily,
+            &cfg.and_then(|c| c.office_site().ok())
+                .unwrap_or_else(|| "KANPUS".into()),
+        ),
         Job::Poll,
         &format!("service: {text}"),
         0,

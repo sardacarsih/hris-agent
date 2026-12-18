@@ -53,6 +53,15 @@ pub const SITES: [&str; 6] = [
     "FSLKEBUN",
     "FSKPKS",
 ];
+/// A Kanpus unit code (HRIS_OFFICE_SITE): fits HRD_FINGER.IDDATA and is no estate or inbox unit.
+pub fn office_site_ok(site: &str) -> bool {
+    !site.is_empty()
+        && site.len() <= 20
+        && site
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && !SITES.contains(&site)
+}
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Plan {
     pub mode: Mode,
@@ -71,9 +80,8 @@ impl Plan {
         Self {
             mode,
             site: match mode {
-                Daily | Monthly => "KANPUS",
                 Inbox | Client => "KSKPKS",
-                Estate => site,
+                Daily | Monthly | Estate => site,
             }
             .into(),
             start: if mode == Daily { day } else { first },
@@ -92,7 +100,7 @@ impl Plan {
         );
         ensure!(
             match self.mode {
-                Daily | Monthly => self.site == "KANPUS",
+                Daily | Monthly => office_site_ok(&self.site),
                 Inbox | Client => self.site == "KSKPKS",
                 Estate => SITES.contains(&self.site.as_str()),
             },
@@ -100,7 +108,7 @@ impl Plan {
         );
         if self.mode.office() {
             ensure!(
-                *self == Self::month(self.mode, "", self.start),
+                *self == Self::month(self.mode, &self.site, self.start),
                 "Periode Kanpus tidak lengkap"
             );
         }
