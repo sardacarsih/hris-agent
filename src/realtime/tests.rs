@@ -348,6 +348,7 @@ impl worker::Office for SyntheticOffice {
             .filter_map(|id| match id.as_str() {
                 "12000" => Some((id.clone(), db::INVALID_OWNER)),
                 "12002" => Some((id.clone(), db::DUPLICATE_OWNER)),
+                "12003" => Some((id.clone(), db::INVALID_OWNER)),
                 _ => None,
             })
             .collect())
@@ -400,6 +401,8 @@ fn integration(base: &Config, agent: &str, url: &str, admin: &sqlx::PgPool) -> R
         ("HRIS_SYNC_MODE", "trigger"),
         ("HRIS_ORACLE_DSN", "synthetic"),
         ("HRIS_ORACLE_USER", "fixture"),
+        // 12003 is ignored; 12002 is listed too but DUPLICATE_OWNER is never ignored.
+        ("HRIS_IGNORE_IDS", "12003, 12002"),
     ]);
     let queue = Queue::open(base)?;
     let mut w = worker::Worker::<SyntheticOffice> {
@@ -425,7 +428,7 @@ fn integration(base: &Config, agent: &str, url: &str, admin: &sqlx::PgPool) -> R
     }
     assert_eq!(IMPORTED.load(std::sync::atomic::Ordering::Relaxed), 1000);
     db::timed(async {
-        sqlx::query("INSERT INTO checkinout SELECT i,'2024-02-29 07:00:00+07','A' FROM (VALUES(12000),(12001),(12002),(10001))v(i)").execute(admin).await?;
+        sqlx::query("INSERT INTO checkinout SELECT i,'2024-02-29 07:00:00+07','A' FROM (VALUES(12000),(12001),(12002),(12003),(10001))v(i)").execute(admin).await?;
         Ok(())
     })?;
     // Simulate a post-Oracle crash for one new row and post-MySQL/pre-ACK
@@ -434,7 +437,7 @@ fn integration(base: &Config, agent: &str, url: &str, admin: &sqlx::PgPool) -> R
     let ids: Vec<_> = interrupted
         .events
         .iter()
-        .filter(|e| !["12000", "12002"].contains(&e.punch.id.as_str()))
+        .filter(|e| !["12000", "12002", "12003"].contains(&e.punch.id.as_str()))
         .map(|e| e.id)
         .collect();
     let route = crate::state::route(&cfg, &Plan::today(Mode::Daily, ""))?;
@@ -464,6 +467,14 @@ fn integration(base: &Config, agent: &str, url: &str, admin: &sqlx::PgPool) -> R
             .iter()
             .all(|f| !f.reason.is_empty() && f.name.is_empty())
     );
+    let ignored: Vec<(String, Option<String>)> = db::timed(async {
+        Ok(sqlx::query_as(
+            "SELECT status,outcome FROM hris_agent.attendance_outbox WHERE userid::text='12003'",
+        )
+        .fetch_all(admin)
+        .await?)
+    })?;
+    assert_eq!(ignored, [("DONE".into(), Some("IGNORED".into()))]);
     assert!(!w.drain_one()?);
     Ok(())
 }

@@ -99,6 +99,7 @@ fn outcome(o: &str) -> (&'static str, Color32) {
         "UNCHANGED" => ("Tidak berubah", GRAY),
         "DUPLICATE" => ("Duplikat", GRAY),
         "EXCLUDED" => ("Di luar rekap", GRAY),
+        "IGNORED" => ("Dikecualikan", GRAY),
         "INVALID_OWNER" => ("Bukan karyawan", RED),
         "DUPLICATE_OWNER" => ("ID ganda di HRD", RED),
         _ => ("Lainnya", GRAY),
