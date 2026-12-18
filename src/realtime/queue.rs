@@ -346,6 +346,58 @@ impl Queue {
         .map(|v: Vec<(String, String)>| v.into_iter().collect())
         .unwrap_or_default()
     }
+    /// (machine, floor) per tap: `checkinout.sn`, then `iclock.alias` and
+    /// `personnel_area.areaname`. Those two need column grants; without them the
+    /// machine falls back to the serial and the floor is empty.
+    pub async fn devices(
+        &self,
+        taps: &[(&str, NaiveDateTime)],
+    ) -> HashMap<(String, NaiveDateTime), (String, String)> {
+        let (Some(from), Some(to)) = (
+            taps.iter().map(|t| t.1).min(),
+            taps.iter().map(|t| t.1).max(),
+        ) else {
+            return HashMap::new();
+        };
+        let ids: Vec<&str> = taps.iter().map(|t| t.0).collect();
+        // No multi-argument unnest on PostgreSQL 9.3: fetch the range, filter here.
+        let rows: Vec<(String, NaiveDateTime, String)> = sqlx::query_as(
+            "SELECT userid::text,checktime::timestamp,coalesce(trim(sn),'') FROM checkinout
+             WHERE userid::text = ANY($1) AND checktime >= $2 AND checktime <= $3",
+        )
+        .bind(&ids)
+        .bind(from)
+        .bind(to)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        let mut serial: HashMap<(String, NaiveDateTime), String> = HashMap::new();
+        for (id, at, sn) in rows {
+            if taps.iter().any(|t| t.0 == id && t.1 == at) {
+                serial.entry((id, at)).or_insert(sn);
+            }
+        }
+        let sns: Vec<&str> = serial.values().map(String::as_str).collect();
+        let names: HashMap<String, (String, String)> = sqlx::query_as(
+            "SELECT i.sn,coalesce(nullif(trim(i.alias),''),i.sn),
+                    coalesce(nullif(trim(a.areaname),''),i.areaid,'')
+             FROM iclock i LEFT JOIN personnel_area a ON a.areaid=i.areaid WHERE i.sn = ANY($1)",
+        )
+        .bind(&sns)
+        .fetch_all(&self.pool)
+        .await
+        .map(|v: Vec<(String, String, String)>| {
+            v.into_iter().map(|(sn, m, f)| (sn, (m, f))).collect()
+        })
+        .unwrap_or_default();
+        serial
+            .into_iter()
+            .map(|(k, sn)| {
+                let v = names.get(&sn).cloned().unwrap_or((sn, String::new()));
+                (k, v)
+            })
+            .collect()
+    }
     pub async fn stats(&self) -> Result<Counts> {
         let r=sqlx::query("SELECT count(CASE WHEN status='PENDING' THEN 1 END),
                 count(CASE WHEN status='PROCESSING' THEN 1 END),count(CASE WHEN status='RETRY' THEN 1 END),

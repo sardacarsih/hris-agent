@@ -163,11 +163,13 @@ Selama service berjalan, `hristrigger.exe` menampilkan **Sinkronisasi Kanpus**. 
 | **Bulanan berikutnya** | Jadwal run berikutnya, lalu hasil run terakhir (`Bulanan · …`) atau alasan gagalnya (`Bulanan gagal: …`, warna kuning) |
 | **Perlu ditinjau** | Maksimal 20 ID dengan event `FAILED`: ID absen, nama di Woowtime, alasan, jumlah event, dan tap terakhir |
 | **Dilewati bulanan** | ID yang tapnya dilewati run bulanan terakhir: ID absen, nama di Woowtime, alasan, jumlah tap, dan tap terakhir. Daftar ini kosong setelah service restart sampai run bulanan berikutnya; jumlahnya tetap tercatat di `state/sync.log` sebagai `lewati_id_tidak_valid` |
-| **Terakhir diproses** | 50 karyawan terakhir yang masuk MySQL: jam, ID absen, nama (dari HRD, atau Woowtime bila tidak ada di HRD), jumlah tap, dan hasil |
+| **Terakhir diproses** | 50 karyawan terakhir yang masuk MySQL: jam, ID absen, nama (dari HRD, atau Woowtime bila tidak ada di HRD), mesin, lantai, jumlah tap, dan hasil |
 
 Alasan di **Perlu ditinjau**: `INVALID_OWNER` tampil sebagai "Bukan karyawan HRD", `DUPLICATE_OWNER` sebagai "ID ganda di HRD", `CORRECTION_REVIEW` sebagai "Koreksi/hapus tap", dan `INVALID_ROW` sebagai "Data tap tidak valid".
 
 Nama di Woowtime dibaca dari `userinfo`. Role Agent memerlukan `GRANT SELECT (userid, badgenumber, name, deptid, active) ON userinfo`. Tanpa grant itu, kolom nama tampil "—".
+
+Mesin dan lantai dibaca dari nomor seri `checkinout.sn`, lalu `iclock.alias` dan `personnel_area.areaname` (lewat `iclock.areaid`). Role Agent memerlukan `GRANT SELECT (sn, alias, areaid) ON iclock` dan `GRANT SELECT (areaid, areaname) ON personnel_area`. Tanpa grant itu, kolom mesin berisi nomor seri dan kolom lantai tampil "-".
 
 Latensi diukur dari saat event siap diproses di Woowtime (`available_at`) sampai commit MySQL. Jadi event yang diantrekan ulang tidak membawa umur tap aslinya. Jeda mesin mengunggah tap ke Woowtime tidak termasuk.
 
