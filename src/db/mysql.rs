@@ -148,7 +148,7 @@ pub(super) async fn publish_on(
             "TANGGAL"
         });
         q.push(",NAMAHARI,NAMABULAN,INFOLIBUR,INFOLIBUR2,JAMMASUK,JAMTERLAMBAT,JAMISTIRAHAT,JAMKEMBALIISTIRAHAT,TERLAMBATISTIRAHAT,JAMPULANG FROM hrd_absensi");
-        day_filter(&mut q, chunk, plan.start, layout.native);
+        day_filter(&mut q, &plan.site, chunk, plan.start, layout.native);
         let mut existing = HashMap::new();
         for r in q.build().fetch_all(&mut *db).await? {
             let fields = (0..13)
@@ -198,7 +198,9 @@ fn batch_len(rows: &[Summary], packet: usize) -> Result<usize> {
 // Sundays are left alone: office.sql never rebuilds them, and another process
 // fills them with "Libur Minggu" rows that the mobile app shows.
 fn period_filter(q: &mut QueryBuilder<MySql>, plan: &Plan, native: bool) {
-    q.push(" WHERE IDDATA='KANPUS' AND TANGGAL ");
+    q.push(" WHERE IDDATA=")
+        .push_bind(plan.site.clone())
+        .push(" AND TANGGAL ");
     if native {
         q.push(">= ")
             .push_bind(plan.start)
@@ -221,11 +223,14 @@ fn period_filter(q: &mut QueryBuilder<MySql>, plan: &Plan, native: bool) {
 }
 fn day_filter<'a>(
     q: &mut QueryBuilder<'a, MySql>,
+    site: &'a str,
     chunk: &'a [Summary],
     day: NaiveDate,
     native: bool,
 ) {
-    q.push(" WHERE IDDATA='KANPUS' AND TANGGAL=");
+    q.push(" WHERE IDDATA=")
+        .push_bind(site)
+        .push(" AND TANGGAL=");
     if native {
         q.push_bind(day);
     } else {
@@ -238,7 +243,12 @@ fn day_filter<'a>(
     }
     q.push(")");
 }
-fn insert_query(rows: &[Summary], native: bool, upsert: bool) -> QueryBuilder<'_, MySql> {
+fn insert_query<'a>(
+    rows: &'a [Summary],
+    site: &'a str,
+    native: bool,
+    upsert: bool,
+) -> QueryBuilder<'a, MySql> {
     let mut q=QueryBuilder::new("INSERT INTO hrd_absensi
         (ABSENID,NAMA,TANGGAL,NAMAHARI,NAMABULAN,INFOLIBUR,INFOLIBUR2,JAMMASUK,JAMTERLAMBAT,JAMISTIRAHAT,JAMKEMBALIISTIRAHAT,TERLAMBATISTIRAHAT,JAMPULANG,IDDATA) ");
     q.push_values(rows, |mut args, row| {
@@ -251,7 +261,7 @@ fn insert_query(rows: &[Summary], native: bool, upsert: bool) -> QueryBuilder<'_
                 args.push_bind(field);
             }
         }
-        args.push("'KANPUS'");
+        args.push_bind(site);
     });
     if upsert {
         q.push(" ON DUPLICATE KEY UPDATE NAMA=VALUES(NAMA),NAMAHARI=VALUES(NAMAHARI),
@@ -262,10 +272,11 @@ fn insert_query(rows: &[Summary], native: bool, upsert: bool) -> QueryBuilder<'_
     }
     q
 }
-async fn check_history(db: &mut MySqlConnection) -> Result<()> {
+async fn check_history(db: &mut MySqlConnection, site: &str) -> Result<()> {
     metrics::record(1, 0, 0, 0);
     let dates: Vec<Option<String>> =
-        sqlx::query_scalar("SELECT DISTINCT TANGGAL FROM hrd_absensi WHERE IDDATA='KANPUS'")
+        sqlx::query_scalar("SELECT DISTINCT TANGGAL FROM hrd_absensi WHERE IDDATA=?")
+            .bind(site)
             .fetch_all(db)
             .await?;
     metrics::record(0, dates.len(), 0, 0);
@@ -318,7 +329,7 @@ async fn write_fenced(
     let mut tx = db.begin().await?;
     if !daily {
         if !layout.native {
-            check_history(&mut tx).await?;
+            check_history(&mut tx, &plan.site).await?;
         }
         let mut delete = QueryBuilder::new("DELETE FROM hrd_absensi");
         period_filter(&mut delete, plan, layout.native);
@@ -331,12 +342,12 @@ async fn write_fenced(
         let chunk = &rows[offset..offset + size];
         if daily && !layout.upsert {
             let mut delete = QueryBuilder::new("DELETE FROM hrd_absensi");
-            day_filter(&mut delete, chunk, plan.start, layout.native);
+            day_filter(&mut delete, &plan.site, chunk, plan.start, layout.native);
             metrics::record(1, 0, 0, 0);
             delete.build().execute(&mut *tx).await?;
         }
         metrics::record(1, 0, 0, 0);
-        insert_query(chunk, layout.native, daily && layout.upsert)
+        insert_query(chunk, &plan.site, layout.native, daily && layout.upsert)
             .build()
             .execute(&mut *tx)
             .await?;
@@ -381,8 +392,8 @@ mod tests {
         assert_eq!(batch_len(&rows, 1 << 20)?, 500);
         assert_eq!(batch_len(&rows, 1280)?, 2);
         assert!(batch_len(&rows, 999).is_err());
-        let query = insert_query(&rows[..BATCH], false, true);
-        assert_eq!(query.sql().matches('?').count(), 13 * BATCH);
+        let query = insert_query(&rows[..BATCH], "KANPUS", false, true);
+        assert_eq!(query.sql().matches('?').count(), 14 * BATCH);
         assert!(query.sql().contains("ON DUPLICATE KEY UPDATE"));
         Ok(())
     }
@@ -395,12 +406,13 @@ mod tests {
             ("2026-12-31", 27),
             ("2025-04-01", 26),
         ] {
-            let plan = Plan::month(Mode::Monthly, "", date.parse()?);
+            let plan = Plan::month(Mode::Monthly, "KANPUS", date.parse()?);
             for native in [true, false] {
                 let mut q = QueryBuilder::new("DELETE FROM hrd_absensi");
                 period_filter(&mut q, &plan, native);
-                assert_eq!(q.sql().matches('?').count(), if native { 2 } else { n });
-                assert!(q.sql().contains("IDDATA='KANPUS'"));
+                assert_eq!(q.sql().matches('?').count(), if native { 3 } else { n + 1 });
+                assert!(q.sql().contains("WHERE IDDATA=?"));
+                assert!(!q.sql().contains("'KANPUS'"));
                 assert!(!q.sql().contains("STR_TO_DATE"));
                 assert_eq!(native, q.sql().contains("DAYOFWEEK(TANGGAL)<>1"));
             }

@@ -125,6 +125,7 @@ KaryawanNonSatpam AS (
     FROM DateNumbers DN
     CROSS JOIN HRD_KARYAWAN B
     LEFT JOIN HRD_FINGER A ON TRUNC(A.ABSENSI) = DN.Tanggal AND A.IDKARYAWAN = B.NOABSEN
+        AND NVL(A.IDDATA, :site) = :site
     LEFT JOIN HRD_LIBURNASIONAL LI ON TRUNC(LI.TGLLIBUR) = DN.Tanggal AND LI.IDDATA = :site
     WHERE
         DN.Tanggal - TRUNC(DN.Tanggal, 'IW') <> 6
@@ -252,6 +253,7 @@ Satpam AS (
         FROM JadwalSatpam J
         LEFT JOIN HRD_FINGER F
             ON F.IDKARYAWAN = J.NOABSEN
+            AND NVL(F.IDDATA, :site) = :site
             AND F.ABSENSI >= J.TANGGAL
             AND F.ABSENSI <= J.TANGGAL + 1 + INTERVAL '8' HOUR
             AND F.ABSENSI <= TO_DATE(J.PERIODE, 'YYYYMM') + INTERVAL '1' MONTH + INTERVAL '8' HOUR

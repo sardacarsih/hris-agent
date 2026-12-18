@@ -92,6 +92,7 @@ KaryawanPerBulan AS (
            DateNumbers DN
            CROSS JOIN HRD_KARYAWAN B
            LEFT JOIN HRD_FINGER A ON TRUNC(A.ABSENSI) = DN.Tanggal AND A.IDKARYAWAN = B.ABSENID
+               AND NVL(A.IDDATA, :site) = :site
            LEFT JOIN HRD_LIBURNASIONAL LI ON TRUNC(LI.TGLLIBUR) = DN.Tanggal
            LEFT JOIN HRD_IZIN IZ ON TRUNC(IZ.DARI) = DN.Tanggal AND IZ.NOABSEN = B.ABSENID
     WHERE

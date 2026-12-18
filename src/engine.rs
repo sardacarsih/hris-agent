@@ -598,6 +598,10 @@ impl Sync<'_> {
                         self.log("lewati_id_tidak_valid", 0, n as u64)?;
                         skipped = format!(" · {n} tap dari {} ID dilewati", bad.len());
                     }
+                }
+                if p.mode.office() {
+                    // Kanpus checks only the IDs with punches, so a shared ID elsewhere in
+                    // HRD_KARYAWAN cannot stop the unit.
                     let ids = db::affected(rows);
                     if !ids.is_empty() {
                         db::verify_ids(&conn, p, &ids)?;
@@ -796,7 +800,7 @@ mod tests {
     fn partial_read_preserves_older_keys_and_deadline() -> Result<()> {
         let data = demo()?;
         let clock = Local::now();
-        let plan = Plan::month(Mode::Daily, "", data[0].at.date());
+        let plan = Plan::month(Mode::Daily, "KANPUS", data[0].at.date());
         let boundary = plan.start.and_hms_opt(7, 0, 0).unwrap();
         let old = Mark {
             day: plan.start,

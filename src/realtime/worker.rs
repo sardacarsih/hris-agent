@@ -68,7 +68,9 @@ impl<T: Office> Worker<'_, T> {
     pub fn drain_one(&mut self) -> Result<bool> {
         let _writer = Writer::acquire()?;
         ensure!(
-            self.store.pending(&Plan::today(Mode::Daily, ""))?.is_none(),
+            self.store
+                .pending(&Plan::today(Mode::Daily, &self.cfg.office_site()?))?
+                .is_none(),
             "Pulihkan pekerjaan Kanpus sebelumnya"
         );
         let claim = self.queue.claim()?;
@@ -95,7 +97,7 @@ impl<T: Office> Worker<'_, T> {
         }
         let mut jobs: VecDeque<_> = days.into_iter().collect();
         while let Some((day, mut events)) = jobs.pop_front() {
-            let plan = Plan::month(Mode::Daily, "", day);
+            let plan = Plan::month(Mode::Daily, &self.cfg.office_site()?, day);
             metrics::reset();
             let mut phase = "VALIDATION";
             let result = self.process(token, &lease, &plan, &mut events, &mut phase);
@@ -255,7 +257,7 @@ impl<T: Office> Worker<'_, T> {
         let mut unchanged = Vec::new();
         let mut excluded = Vec::new();
         for e in events.iter() {
-            let key = format!("{}-KANPUS", e.punch.id);
+            let key = format!("{}-{}", e.punch.id, plan.site);
             if !seen.insert((key.clone(), e.punch.at.and_utc().timestamp())) {
                 duplicates.push(e.id);
             } else if changed.contains(&key) {
@@ -282,14 +284,10 @@ impl<T: Office> Worker<'_, T> {
             0,
         )?;
         let acked = ids(events);
+        let suffix = format!("-{}", plan.site);
         let mut names: HashMap<String, String> = summary
             .iter()
-            .filter_map(|r| {
-                Some((
-                    r.absenid.strip_suffix("-KANPUS")?.to_owned(),
-                    r.nama.clone(),
-                ))
-            })
+            .filter_map(|r| Some((r.absenid.strip_suffix(&suffix)?.to_owned(), r.nama.clone())))
             .collect();
         let missing: HashSet<&str> = owner
             .values()

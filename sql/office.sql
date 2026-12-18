@@ -26,6 +26,7 @@ Attendance AS (
                 WHEN A.NO_CUTI IS NOT NULL THEN 'CUTI' END AS LeaveInfo
     FROM HRD_FINGER A CROSS JOIN DateRange R
     WHERE A.ABSENSI >= R.StartDate AND A.ABSENSI < R.EndDate + 1
+      AND NVL(A.IDDATA, :site) = :site
       AND EXISTS (SELECT 1 FROM Employees E WHERE E.ABSENID = A.IDKARYAWAN)
 ),
 Punches AS (

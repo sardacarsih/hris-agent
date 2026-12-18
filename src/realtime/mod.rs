@@ -288,7 +288,7 @@ fn poll(cfg: &Config, opts: &Settings, stop: &Receiver<()>, panel: &Shared) -> R
     loop {
         let start = Instant::now();
         check_config(cfg)?;
-        let plan = Plan::today(Mode::Daily, "");
+        let plan = Plan::today(Mode::Daily, &cfg.office_site()?);
         match engine::execute(cfg.clone(), &plan, Job::Poll, &|_| {}) {
             Ok(out) => {
                 let mut p = panel.lock().unwrap();
@@ -326,7 +326,8 @@ fn targets(day: NaiveDate, time: NaiveTime, opts: &Settings) -> Vec<(&'static st
 fn monthly(cfg: &Config, opts: &Settings, stop: &Receiver<()>, panel: &Shared) -> Result<()> {
     ensure!(!cfg.replace(), "Penggantian Oracle dinonaktifkan");
     let mut store = Store::open(&cfg.state_dir())?;
-    let base = Plan::today(Mode::Monthly, "");
+    let site = cfg.office_site()?;
+    let base = Plan::today(Mode::Monthly, &site);
     let route = crate::state::route(cfg, &base).context("Konfigurasi bulanan belum lengkap")?;
     cfg.database("HRIS_POSTGRES", Mode::Monthly)?;
     let queue = if opts.trigger {
@@ -342,7 +343,7 @@ fn monthly(cfg: &Config, opts: &Settings, stop: &Receiver<()>, panel: &Shared) -
             if store.scheduled(&key, now.date_naive(), false)? {
                 continue;
             }
-            let plan = Plan::month(Mode::Monthly, "", date);
+            let plan = Plan::month(Mode::Monthly, &site, date);
             if store.pending(&plan)?.is_some() {
                 anyhow::bail!("Kiriman Kanpus tertunda. Gunakan Pulihkan")
             }
@@ -438,12 +439,12 @@ fn monitor(cfg: &Config, opts: &Settings, stop: &Receiver<()>, status: Shared) -
     let queue = Queue::open(cfg)
         .map_err(|_| anyhow::anyhow!("Periksa koneksi, trigger, channel dan hak akses Woowtime"))?;
     let mut store = Store::open(&cfg.state_dir())?;
+    let today = Plan::today(Mode::Daily, &cfg.office_site()?);
     ensure!(
-        store.pending(&Plan::today(Mode::Daily, ""))?.is_none(),
+        store.pending(&today)?.is_none(),
         "Pulihkan pekerjaan Kanpus sebelumnya"
     );
-    crate::state::route(cfg, &Plan::today(Mode::Daily, ""))
-        .context("Konfigurasi tujuan tidak lengkap")?;
+    crate::state::route(cfg, &today).context("Konfigurasi tujuan tidak lengkap")?;
     cfg.need("HRIS_ORACLE_PASSWORD")?;
     let (tx, rx) = mpsc::sync_channel(1);
     let _listener = spawn_listener(

@@ -29,7 +29,7 @@ fn mysql_transaction() -> Result<()> {
             jam_masuk: "07:01:00".into(),
             ..Default::default()
         };
-        let month = Plan::month(Mode::Monthly, "", date);
+        let month = Plan::month(Mode::Monthly, "KANPUS", date);
         let layout = Layout {
             native: false,
             upsert: true,
@@ -71,7 +71,7 @@ fn mysql_transaction() -> Result<()> {
             write_mysql(
                 &mut db,
                 layout,
-                &Plan::month(mode, "", date),
+                &Plan::month(mode, "KANPUS", date),
                 std::slice::from_ref(&row),
                 &|_| {},
             )
@@ -82,7 +82,7 @@ fn mysql_transaction() -> Result<()> {
                 .fetch_all(&mut db)
                 .await?;
         assert_eq!(ids, ["1", "1-KANPUS", "2"]);
-        let daily = Plan::month(Mode::Daily, "", date);
+        let daily = Plan::month(Mode::Daily, "KANPUS", date);
         many[BATCH].nama = "ok".into();
         write_mysql(&mut db, layout, &daily, &many, &|_| {}).await?;
         many[0].nama = "updated".into();
@@ -185,12 +185,12 @@ fn oracle_reports() -> Result<()> {
             conn.execute("INSERT INTO HRD_KARYAWAN (NIK,NOABSEN,ABSENID,NAMA,IDDATA,AKTIF,NONAKTIF,STATUS_KARYAWAN) VALUES (:1,:2,:3,'Demo',:4,'Y','T',:5)", &[&id,&id,&id,&site,&status])?;
         }
         let friday = NaiveDate::from_ymd_opt(2024, 2, 2).unwrap();
-        let daily = Plan::month(Mode::Daily, "", friday);
+        let daily = Plan::month(Mode::Daily, "KANPUS", friday);
         let rows = read_log(
             "1\t2024-02-02 07:00:00\t1\t1\n1\t2024-02-02 11:15:00\t1\t1\n1\t2024-02-03 13:00:00\t1\t1",
             false,
         )?;
-        let month = Plan::month(Mode::Monthly, "", friday);
+        let month = Plan::month(Mode::Monthly, "KANPUS", friday);
         verify_unit(&conn, &month, &rows)?;
         // Unknown cards and IDs of another unit are skipped by the monthly import.
         let ids = ["1", "2", "8000003"].map(String::from);
@@ -203,6 +203,19 @@ fn oracle_reports() -> Result<()> {
         );
         assert_eq!(insert(&conn, &month, &rows, &|_| {})?, 3);
         assert_eq!(insert(&conn, &month, &rows, &|_| {})?, 0);
+        // The same ID and time at another unit is a separate tap.
+        let other = Plan {
+            site: "KSKPKS".into(),
+            ..month.clone()
+        };
+        assert_eq!(insert(&conn, &other, &rows, &|_| {})?, 3);
+        let kanpus: i64 = conn.query_row_as(
+            "SELECT COUNT(*) FROM HRD_FINGER WHERE IDKARYAWAN='1' AND IDDATA='KANPUS'",
+            &[],
+        )?;
+        assert_eq!(kanpus, 3);
+        // Legacy baselines below do not filter IDDATA.
+        conn.execute("DELETE FROM HRD_FINGER WHERE IDDATA='KSKPKS'", &[])?;
         conn.execute("INSERT INTO HRD_FINGER(IDKARYAWAN,ABSENSI,NO_IZIN) VALUES ('1',DATE '2024-02-05','P1')",&[])?;
         conn.execute(
             "INSERT INTO HRD_FINGER(IDKARYAWAN,ABSENSI,NO_CUTI) VALUES ('1',DATE '2024-02-06','C')",
@@ -279,7 +292,8 @@ fn oracle_reports() -> Result<()> {
             "INSERT INTO HRD_KARYAWAN(NIK,ABSENID,NOABSEN,IDDATA) VALUES ('9','9','1','OTHER')",
             &[],
         )?;
-        assert!(verify_ids(&conn, &daily, &["1".into()]).is_err());
+        // Another unit reusing ID 1 no longer blocks KANPUS.
+        assert_eq!(verify_ids(&conn, &daily, &["1".into()])?, 1);
         let mut batch: Vec<_> = (0..=BATCH)
             .map(|i| Punch {
                 at: rows[0].at + chrono::Duration::seconds(100 + i as i64),

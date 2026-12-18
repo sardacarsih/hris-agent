@@ -167,40 +167,33 @@ pub fn affected(rows: &[Punch]) -> Vec<String> {
 pub fn verify_unit(conn: &Oracle, plan: &Plan, rows: &[Punch]) -> Result<usize> {
     verify_owners(conn, plan, &affected(rows), true)
 }
-// No owner cache. The alternate key on another unit can also collide with HRD_FINGER.
 pub fn verify_ids(conn: &Oracle, plan: &Plan, ids: &[String]) -> Result<usize> {
     verify_owners(conn, plan, ids, false)
 }
-/// (ID, unit) rows of HRD_KARYAWAN for these IDs; an empty `ids` reads every row.
+/// (ID, unit) rows of HRD_KARYAWAN of this unit for these IDs; an empty `ids` reads the
+/// whole unit. Other units may reuse an ID: HRD_FINGER.IDDATA keeps their taps apart.
 fn owners(conn: &Oracle, plan: &Plan, ids: &[String]) -> Result<Vec<(String, String)>> {
-    let (key, other) = if plan.mode.office() || plan.site == "FBNPAHLAWAN" {
-        ("ABSENID", "NOABSEN")
+    ensure!(
+        conn.has("HRD_FINGER", "IDDATA")?,
+        "Kolom HRD_FINGER.IDDATA belum ada. Jalankan tools/iddata/oracle.sql"
+    );
+    let key = if plan.mode.office() || plan.site == "FBNPAHLAWAN" {
+        "ABSENID"
     } else {
-        ("NOABSEN", "ABSENID")
+        "NOABSEN"
     };
-    let has_other = conn.has("HRD_KARYAWAN", other)?;
     let mut owners = Vec::new();
     let site = Text(&plan.site);
     for chunk in ids.chunks(BATCH).chain(ids.is_empty().then_some(ids)) {
         let names = id_names(chunk);
         let values = texts(chunk);
         let mut binds = id_binds(&names, &values);
-        let select = |col: &str| {
-            format!(
-                "SELECT TRIM(CAST({col} AS VARCHAR2(128))),TRIM(IDDATA)
-            FROM HRD_KARYAWAN WHERE {col} IS NOT NULL {}",
-                id_filter(col, &names)
-            )
-        };
-        let mut sql = select(key);
-        if has_other {
-            // The other column only counts for other units.
-            sql.push_str(&format!(
-                " UNION ALL {} AND (TRIM(IDDATA) IS NULL OR TRIM(IDDATA) <> :site)",
-                select(other)
-            ));
-            binds.push(("site", &site));
-        }
+        binds.push(("site", &site));
+        let sql = format!(
+            "SELECT TRIM(CAST({key} AS VARCHAR2(128))),TRIM(IDDATA)
+            FROM HRD_KARYAWAN WHERE {key} IS NOT NULL AND TRIM(IDDATA) = :site {}",
+            id_filter(key, &names)
+        );
         metrics::record(1, 0, 0, 0);
         for record in conn
             .query_named(&sql, &binds)
@@ -218,26 +211,25 @@ fn owners(conn: &Oracle, plan: &Plan, ids: &[String]) -> Result<Vec<(String, Str
 fn verify_owners(conn: &Oracle, plan: &Plan, ids: &[String], full: bool) -> Result<usize> {
     // An empty scope explicitly requests a full integrity check.
     let scope = if full { &[][..] } else { ids };
-    let mut owners = HashMap::new();
-    for (id, unit) in self::owners(conn, plan, scope)? {
-        check_owner(&mut owners, id, unit, &plan.site)?;
-    }
-    let count = owners.values().filter(|v| **v == plan.site).count();
-    ensure!(count > 0, "Unit tidak ditemukan di HRD_KARYAWAN");
+    let owners: HashSet<_> = self::owners(conn, plan, scope)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    ensure!(!owners.is_empty(), "Unit tidak ditemukan di HRD_KARYAWAN");
     ensure!(
-        ids.iter().all(|id| owners.get(id) == Some(&plan.site)),
+        ids.iter().all(|id| owners.contains(id)),
         "ID sumber tidak terdaftar untuk unit ini"
     );
-    Ok(count)
+    Ok(owners.len())
 }
 /// Outbox code for an attendance ID held by several HRD_KARYAWAN rows of the unit.
 pub const DUPLICATE_OWNER: &str = "DUPLICATE_OWNER";
-/// Outbox code for an ID that is unknown, of another unit, or shared across units.
+/// Outbox code for an ID that is not registered for this unit.
 pub const INVALID_OWNER: &str = "INVALID_OWNER";
 
 /// Source IDs Kanpus must hold back, with their outbox code: an attendance ID has to
 /// belong to exactly one HRD_KARYAWAN row, of this unit. Unknown cards (PJT, CS, visitors),
-/// IDs of another unit and IDs shared by several rows are returned so the rest of the
+/// IDs only of another unit and IDs shared by several rows are returned so the rest of the
 /// batch or month is still processed.
 pub fn invalid_owners(
     conn: &Oracle,
@@ -270,22 +262,6 @@ fn invalid_from(
         })
         .collect()
 }
-fn check_owner(
-    owners: &mut HashMap<String, String>,
-    id: String,
-    unit: String,
-    site: &str,
-) -> Result<()> {
-    if let Some(previous) = owners.get(&id) {
-        ensure!(
-            previous == &unit || (previous != site && unit != site),
-            "ID absensi {id} dipakai lintas unit ({previous} dan {unit}). Proses dibatalkan."
-        );
-    }
-    owners.insert(id, unit);
-    Ok(())
-}
-
 fn unique_punches(rows: &[Punch]) -> Vec<(&Punch, NaiveDateTime)> {
     let mut seen = HashSet::new();
     rows.iter()
@@ -308,10 +284,15 @@ pub fn insert(
     } else {
         (", KETERANGAN", ",'HRIS TRIGGER'")
     };
-    let sql=format!("INSERT INTO HRD_FINGER(IDKARYAWAN, ABSENSI, IDMESIN{extra})
-        SELECT s.pid,s.stamp,s.device{value} FROM
-        (SELECT :1 AS pid,:2 AS stamp,:3 AS device FROM dual) s
-        WHERE NOT EXISTS (SELECT 1 FROM HRD_FINGER f WHERE f.IDKARYAWAN=s.pid AND f.ABSENSI=s.stamp)");
+    // A NULL IDDATA row (older tap, or HRD leave entry) counts for every unit.
+    let sql = format!(
+        "INSERT INTO HRD_FINGER(IDKARYAWAN, ABSENSI, IDMESIN, IDDATA{extra})
+        SELECT s.pid,s.stamp,s.device,s.site{value} FROM
+        (SELECT :1 AS pid,:2 AS stamp,:3 AS device,:4 AS site FROM dual) s
+        WHERE NOT EXISTS (SELECT 1 FROM HRD_FINGER f WHERE f.IDKARYAWAN=s.pid AND f.ABSENSI=s.stamp
+            AND (f.IDDATA=s.site OR f.IDDATA IS NULL))"
+    );
+    let site = Text(&plan.site);
     let unique = unique_punches(rows);
     let result = (|| -> Result<u64> {
         // The driver auto-executes a full buffer. Keep one spare slot for explicit flushes.
@@ -319,7 +300,7 @@ pub fn insert(
         let mut inserted = 0;
         for (i, chunk) in unique.chunks(BATCH).enumerate() {
             for (p, at) in chunk {
-                stmt.append_row(&[&p.id, at, &p.device])?;
+                stmt.append_row(&[&p.id, at, &p.device, &site])?;
             }
             metrics::record(1, 0, 0, 0);
             stmt.execute()?;
@@ -367,7 +348,7 @@ pub fn report_scope(conn: &Oracle, plan: &Plan, scope: Option<&[String]>) -> Res
             for row in &partial {
                 let id = row
                     .absenid
-                    .strip_suffix("-KANPUS")
+                    .strip_suffix(&format!("-{}", plan.site))
                     .context("Unit rekap harian salah")?
                     .trim();
                 ensure!(
@@ -558,7 +539,7 @@ mod tests {
     #[test]
     fn complete_month_requires_each_employee_and_workday() -> Result<()> {
         for date in ["2024-02-01", "2025-02-01", "2026-12-01"] {
-            let plan = Plan::month(Mode::Monthly, "", date.parse()?);
+            let plan = Plan::month(Mode::Monthly, "KANPUS", date.parse()?);
             let ids = vec!["1-KANPUS".to_owned(), "2-KANPUS".to_owned()];
             let mut rows = Vec::new();
             for day in plan
@@ -607,17 +588,5 @@ mod tests {
                 code("5", INVALID_OWNER),
             ])
         );
-    }
-    #[test]
-    fn reject_shared_ids_in_either_order() {
-        for (a, b) in [("KANPUS", "XYZ"), ("XYZ", "KANPUS")] {
-            let mut owners = HashMap::new();
-            check_owner(&mut owners, "17".into(), a.into(), "KANPUS").unwrap();
-            let err = check_owner(&mut owners, "17".into(), b.into(), "KANPUS").unwrap_err();
-            assert!(
-                err.to_string()
-                    .contains("ID absensi 17 dipakai lintas unit")
-            );
-        }
     }
 }

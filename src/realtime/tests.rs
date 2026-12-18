@@ -206,7 +206,7 @@ fn postgres_outbox() -> Result<()> {
     assert_eq!(stats()?.failed, 2);
     let month = Plan::month(
         Mode::Monthly,
-        "",
+        "KANPUS",
         Utc::now().with_timezone(&wib()).date_naive(),
     );
     assert!(!q.month_clear(&month)?);
@@ -440,7 +440,7 @@ fn integration(base: &Config, agent: &str, url: &str, admin: &sqlx::PgPool) -> R
         .filter(|e| !["12000", "12002", "12003"].contains(&e.punch.id.as_str()))
         .map(|e| e.id)
         .collect();
-    let route = crate::state::route(&cfg, &Plan::today(Mode::Daily, ""))?;
+    let route = crate::state::route(&cfg, &Plan::today(Mode::Daily, "KANPUS"))?;
     w.store.queue_resume(&w.queue.stream, &route, &ids)?;
     w.store.queue_checkpoint(&w.queue.stream, &ids, false)?;
     drop(w.store);

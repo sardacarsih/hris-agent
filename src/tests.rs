@@ -31,12 +31,12 @@ fn sample(site: &str) -> Summary {
 }
 #[test]
 fn scope() {
-    let plan = Plan::month(Mode::Daily, "", date());
+    let plan = Plan::month(Mode::Daily, "KANPUS", date());
     let mut row = sample("KANPUS");
     assert!(in_scope(&plan, &row).unwrap());
     row.jam_masuk.clear();
     assert!(!in_scope(&plan, &row).unwrap());
-    assert!(in_scope(&Plan::month(Mode::Monthly, "", date()), &row).unwrap());
+    assert!(in_scope(&Plan::month(Mode::Monthly, "KANPUS", date()), &row).unwrap());
     row.tanggal = "12-02-2024".into();
     row.jam_masuk = "06:45".into();
     assert!(!in_scope(&plan, &row).unwrap());
@@ -80,7 +80,7 @@ fn offline() {
     for mode in Mode::ALL {
         let output = engine::execute(
             Config::fixture(&[]),
-            &Plan::today(mode, SITES[0]),
+            &Plan::today(mode, if mode.office() { "KANPUS" } else { SITES[0] }),
             Job::Demo,
             &|_| {},
         )
@@ -142,8 +142,11 @@ fn woowtime_fixture() -> Result<()> {
     assert!(url.contains("@127.0.0.1:"));
     let cfg = Config::fixture(&[("HRIS_POSTGRES", &url), ("HRIS_POSTGRES_MONTHLY", &url)]);
     let today = Local::now().date_naive();
-    assert_eq!(db::total(&cfg, &Plan::month(Mode::Monthly, "", today))?, 3);
-    let plan = Plan::month(Mode::Daily, "", today);
+    assert_eq!(
+        db::total(&cfg, &Plan::month(Mode::Monthly, "KANPUS", today))?,
+        3
+    );
+    let plan = Plan::month(Mode::Daily, "KANPUS", today);
     let data = db::office(&cfg, &plan)?;
     assert_eq!(data.len(), 2);
     assert_eq!(data[0].id, "17");
@@ -153,9 +156,12 @@ fn woowtime_fixture() -> Result<()> {
         data[1..]
     );
     assert!(db::office_from(&cfg, &plan, today.and_hms_opt(7, 15, 1).unwrap())?.is_empty());
-    let monthly = db::office(&cfg, &Plan::month(Mode::Monthly, "", today))?;
+    let monthly = db::office(&cfg, &Plan::month(Mode::Monthly, "KANPUS", today))?;
     assert_eq!(monthly.len(), 3);
-    let tied = db::office(&cfg, &Plan::month(Mode::Daily, "", "2001-01-01".parse()?))?;
+    let tied = db::office(
+        &cfg,
+        &Plan::month(Mode::Daily, "KANPUS", "2001-01-01".parse()?),
+    )?;
     assert_eq!(
         tied.iter()
             .map(|p| (&*p.id, &*p.device))
@@ -251,7 +257,7 @@ fn client_to_server_fixture() -> Result<()> {
 #[test]
 fn read_only_blocks_writes() {
     for mode in Mode::ALL {
-        let plan = Plan::today(mode, SITES[0]);
+        let plan = Plan::today(mode, if mode.office() { "KANPUS" } else { SITES[0] });
         for job in [
             Job::Import,
             Job::Publish,
@@ -356,7 +362,7 @@ fn recovery_phases_and_lock() -> Result<()> {
         ("HRIS_MYSQL_MONTHLY", "mysql://localhost/db"),
         ("HRIS_REPLACE_MONTH", "YES"),
     ]);
-    let plan = Plan::month(Mode::Monthly, "", date());
+    let plan = Plan::month(Mode::Monthly, "KANPUS", date());
     let failure = engine::execute(cfg.clone(), &plan, Job::Start, &|_| {})
         .err()
         .unwrap();
@@ -403,7 +409,7 @@ fn log_rotation() -> Result<()> {
         fs::File::create(dir.path().join("sync.log"))?.set_len(1_048_576)?;
         state::log(
             dir.path(),
-            &Plan::today(Mode::Daily, ""),
+            &Plan::today(Mode::Daily, "KANPUS"),
             Job::Start,
             "selesai",
             2,
@@ -417,7 +423,7 @@ fn log_rotation() -> Result<()> {
 #[test]
 fn pending_scope_survives_restart_and_legacy_entries() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let plan = Plan::month(Mode::Daily, "", date());
+    let plan = Plan::month(Mode::Daily, "KANPUS", date());
     let ids = vec!["001".to_string(), "002".to_string()];
     let mut pending = Pending {
         plan: plan.clone(),
@@ -456,7 +462,7 @@ fn daily_poll_after_restart() -> Result<()> {
         ("HRIS_ORACLE_USER", "test"),
         ("HRIS_MYSQL", "mysql://127.0.0.1:1/fixture"),
     ]);
-    let plan = Plan::today(Mode::Daily, "");
+    let plan = Plan::today(Mode::Daily, "KANPUS");
     let route = state::route(&cfg, &plan)?;
     engine::execute(cfg.clone(), &plan, Job::Reset, &|_| {})?;
     let previous = Store::open(dir.path())?.mark(&plan, &route)?.unwrap();
@@ -476,5 +482,66 @@ fn daily_poll_after_restart() -> Result<()> {
     assert!(format!("{failure:#}").contains("dihapus"));
     let saved = Store::open(dir.path())?.mark(&plan, &route)?.unwrap();
     assert_eq!(saved.checked, 0);
+    Ok(())
+}
+#[test]
+fn office_site_from_env() -> Result<()> {
+    assert_eq!(Config::fixture(&[]).office_site()?, "KANPUS");
+    let cfg = Config::fixture(&[("HRIS_OFFICE_SITE", " kanpus2 ")]);
+    assert_eq!(cfg.office_site()?, "KANPUS2");
+    for bad in ["kanpus pusat", "KSKPKS", "K-1", &"A".repeat(21)] {
+        assert!(
+            Config::fixture(&[("HRIS_OFFICE_SITE", bad)])
+                .office_site()
+                .is_err()
+        );
+    }
+    let plan = Plan::month(Mode::Daily, "KANPUS2", date());
+    assert_eq!(plan.site, "KANPUS2");
+    plan.validate()?;
+    for bad in ["", "KSKPKS"] {
+        assert!(Plan::month(Mode::Monthly, bad, date()).validate().is_err());
+    }
+    Ok(())
+}
+#[test]
+fn office_site_change_needs_clean_state() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = Config::fixture(&[
+        ("TEST_STATE", dir.path().to_str().unwrap()),
+        ("HRIS_ORACLE_DSN", "fixture"),
+        ("HRIS_ORACLE_USER", "test"),
+        ("HRIS_MYSQL", "mysql://localhost/db"),
+    ]);
+    let old = Plan::month(Mode::Daily, "KANPUS", date());
+    let new = Plan::month(Mode::Daily, "KANPUS2", date());
+    // KANPUS keeps the route of earlier releases; another unit is another destination.
+    assert_eq!(
+        state::route(&cfg, &old)?,
+        state::hash(serde_json::to_vec(&[
+            "fixture",
+            "test",
+            "mysql://localhost/db"
+        ])?)
+    );
+    assert_ne!(state::route(&cfg, &old)?, state::route(&cfg, &new)?);
+    let mut store = Store::open(dir.path())?;
+    store.save(&Pending {
+        affected: None,
+        plan: old.clone(),
+        route: state::route(&cfg, &old)?,
+        mark: None,
+        stage: Stage::Publish,
+    })?;
+    store.save(&Pending {
+        affected: None,
+        plan: Plan::month(Mode::Estate, "KSKBBL", date()),
+        route: "estate".into(),
+        mark: None,
+        stage: Stage::Publish,
+    })?;
+    assert!(store.pending(&old)?.is_some());
+    let err = store.pending(&new).unwrap_err().to_string();
+    assert!(err.contains("unit KANPUS") && err.contains("HRIS_OFFICE_SITE"));
     Ok(())
 }
