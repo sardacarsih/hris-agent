@@ -39,9 +39,7 @@ Releases: pushing a new version tag (`v1.2.3`, `-rc.N` → prerelease) triggers 
 
 **Modes** (`model::Mode`): `Daily` (Kanpus harian), `Monthly` (Kanpus bulanan), `Estate` (Kebun), `Client` (upload `lognewclient.dat`), `Inbox` (server receives uploaded file). Each mode has a different source, schedule and destination — see the README "Alur data" table. A `Plan` = mode + unit + period.
 
-**Two Kanpus pipelines**, selected by `HRIS_SYNC_MODE`:
-- `trigger` (new configs): `src/realtime/` — a PostgreSQL `LISTEN` on `HRIS_PG_CHANNEL` wakes a worker that claims up to 500 events from a durable outbox table in Woowtime (`sql/outbox_*.sql`, installed by a DBA via `tools/outbox/*.sql`, must work on PostgreSQL 9.3). Per-event Oracle commit progress is kept in SQLite; only changed recaps are written to MySQL (`db::publish_changes`). `realtime::monitor` also runs the monthly schedule (WIB, fixed +07:00). See `docs/outbox.md`.
-- `polling` (default when unset): `engine.rs` reads a 15-minute window, reconciles the day every 5 minutes, and narrows Oracle recaps to affected IDs.
+**Kanpus daily pipeline** (trigger only; `HRIS_SYNC_MODE` may be unset or `trigger`, `polling` was removed and is rejected): `src/realtime/` — a PostgreSQL `LISTEN` on `HRIS_PG_CHANNEL` wakes a worker that claims up to 500 events from a durable outbox table in Woowtime (`sql/outbox_*.sql`, installed by a DBA via `tools/outbox/*.sql`, must work on PostgreSQL 9.3). Per-event Oracle commit progress is kept in SQLite; only changed recaps are written to MySQL (`db::publish_changes`). `realtime::monitor` also runs the monthly schedule (WIB, fixed +07:00). See `docs/outbox.md`.
 
 **Job flow**: `ui.rs` (egui `App`) dispatches an `engine::Job` on a background thread via `engine::execute`. `Job::writes()` decides which jobs need write mode (`HRIS_LIVE=YES`) and the single-writer lock (`state::Writer`, a Windows named mutex). Order is always: read source → verify IDs against `HRD_KARYAWAN` for the unit → insert into Oracle (dedupe on ID + time at 1 s precision) → commit → publish to MySQL/API. Because Oracle commits before publishing, a failed publish leaves a `Pending` row in `state/sync.sqlite` (`state::Store`, stages in `state::Stage`) that the UI resolves with **Pulihkan** (retry) or **Sudah diterima** (acknowledge). Pending jobs are bound to a destination identity (`state::route`).
 
@@ -54,5 +52,5 @@ Releases: pushing a new version tag (`v1.2.3`, `-rc.N` → prerelease) triggers 
 ## Safety invariants to preserve
 
 - Never add bulk deletes in Oracle; imports are insert-if-missing only.
-- Polling mode blocks automatic cycles when a correction removes previously seen ID/time/machine rows — don't weaken that check.
+- Automatic Estate/monthly cycles (`engine::reconcile`) block when a correction removes previously seen ID/time/machine rows — don't weaken that check.
 - `state/`, `.env`, and attendance files contain personal data; never commit or package them.

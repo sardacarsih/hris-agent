@@ -35,7 +35,7 @@ Kolom waktu disalin dari tipe asli `checktime`. Nilai timestamp tanpa zona diper
 
 ## Pengoperasian
 
-- Salin [.env.example](../.env.example). Pertahankan `HRIS_LIVE=NO` dan `HRIS_REPLACE_MONTH=NO` saat menjalankan **Tes sumber** dan **Periksa tujuan**. Gunakan `HRIS_SYNC_MODE=trigger` serta channel yang sama dengan instalasi. Tanpa kunci mode, Agent memakai polling setiap 1.000 ms. Mode polling dapat dipilih secara eksplisit.
+- Salin [.env.example](../.env.example). Pertahankan `HRIS_LIVE=NO` dan `HRIS_REPLACE_MONTH=NO` saat menjalankan **Tes sumber** dan **Periksa tujuan**. Gunakan `HRIS_SYNC_MODE=trigger` serta channel yang sama dengan instalasi. Mode polling sudah dihapus; `HRIS_SYNC_MODE=polling` ditolak saat start.
 - Setelah verifikasi dan persetujuan, matikan semua penulis lama untuk tujuan yang sama, termasuk VB.NET. Gunakan satu komputer penulis. Aktifkan `HRIS_LIVE=YES`, buka ulang Agent, pilih **Kanpus harian → Mulai otomatis** dan konfirmasi. Pertahankan aplikasi berjalan. Perubahan konfigurasi memerlukan restart.
 - Di server khusus Kanpus, pasang Agent sebagai [Windows service](../README.md#windows-service-kanpus) agar harian dan bulanan berjalan tanpa login dan pulih otomatis setelah restart. Langkah GUI di bawah tetap berlaku untuk komputer tanpa service.
 - Pilih **Kanpus bulanan → Mulai otomatis** secara terpisah jika dibutuhkan. Isi kedua koneksi bulanan dan verifikasi tujuannya. Periode yang masih mempunyai event tertunda, koreksi tap atau data tap tidak valid menunggu peninjauan; event gagal karena ID (`INVALID_OWNER`, `DUPLICATE_OWNER`) tidak menahan bulanan. Jika aplikasi melewatkan satu hari penuh, cocokkan periode yang terlewat sebelum melanjutkan. Jadwal, penggantian MySQL dan ID yang dilewati dijelaskan di [bagian Bulanan](alur-kanpus.md#bulanan).
@@ -135,7 +135,7 @@ Skrip mencetak jumlah Woowtime per tanggal dan menulis `hasil.csv`. `SESUAI`, `B
 
 ## Rollback
 
-Hentikan monitoring dan pastikan transaksi aktif sudah selesai. Jika trigger mengganggu penerimaan mesin, prioritaskan disable segera. Pertahankan semua event dan catatan SQLite. Cocokkan pekerjaan yang tertunda sebelum mengaktifkan satu penulis dalam mode polling. Catat rentang waktu tanpa trigger untuk rekonsiliasi manual bila melewati dua hari.
+Hentikan monitoring dan pastikan transaksi aktif sudah selesai. Jika trigger mengganggu penerimaan mesin, prioritaskan disable segera. Pertahankan semua event dan catatan SQLite. Selama trigger nonaktif tetapi tabel outbox masih ada, rekonsiliasi Agent (`HRIS_RECONCILE_SECONDS`, bawaan 5 menit) tetap memasukkan tap hari ini dan kemarin ke antrean. Rollback penuh dengan `rollback.sql` menghentikan sinkronisasi Kanpus harian; setelah itu gunakan **Sinkron sekali** secara manual. Catat rentang waktu tanpa trigger untuk rekonsiliasi manual bila melewati dua hari.
 
 ```powershell
 psql -X -v source_schema=public -f tools/outbox/disable.sql

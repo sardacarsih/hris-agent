@@ -88,8 +88,6 @@ pub struct Mark {
     pub checked: i64,
     #[serde(default)]
     pub keys: std::collections::HashSet<String>,
-    #[serde(default)]
-    pub window: Option<std::collections::HashMap<String, chrono::NaiveDateTime>>,
 }
 impl Mark {
     pub fn can_skip(&self, day: NaiveDate, count: i64, now: i64) -> bool {

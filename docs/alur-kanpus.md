@@ -147,7 +147,7 @@ Bulanan · 0 masuk Oracle · 4023 rekap dikirim · 202 tap dari 14 ID dilewati
 - Karyawan yang tapnya dilewati tetap muncul di rekap sesuai roster `office.sql`, tetapi jam masuk dan pulangnya kosong selama tap itu belum ada di Oracle.
 - **Perbaikan dilakukan HR di `HRD_KARYAWAN`**: daftarkan ID baru, pindahkan ID ganda ke satu baris, atau kosongkan `NOABSEN` karyawan nonaktif yang bentrok. Setelah itu, job bulanan berikutnya otomatis mengambil tap tersebut.
 - ID yang sama di unit lain sah. Tap ditulis dengan `HRD_FINGER.IDDATA` = unit, dan rekap hanya menghitung tap unitnya sendiri ditambah baris lama tanpa `IDDATA`.
-- Pemeriksaan seluruh karyawan unit tetap dipakai oleh **Periksa tujuan** dan **Rekap**. Mode polling harian hanya memeriksa ID yang punya tap.
+- Pemeriksaan seluruh karyawan unit tetap dipakai oleh **Periksa tujuan** dan **Rekap**. Kanpus harian hanya memeriksa ID yang punya tap.
 
 ## Layar status
 
