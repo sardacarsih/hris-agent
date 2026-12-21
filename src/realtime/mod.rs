@@ -25,7 +25,7 @@ use std::{
 };
 
 /// Known non-employee cards listed in `HRIS_IGNORE_IDS`.
-pub(super) fn ignore_ids(cfg: &Config) -> Vec<String> {
+pub(crate) fn ignore_ids(cfg: &Config) -> Vec<String> {
     cfg.get("HRIS_IGNORE_IDS", "")
         .split(',')
         .map(str::trim)
