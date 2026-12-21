@@ -80,12 +80,15 @@ impl Output {
     }
 }
 /// One entry per skipped ID: its code, punch count and last punch, newest first.
+/// Known non-employee cards (`HRIS_IGNORE_IDS`) that are INVALID_OWNER are left out, as in daily.
 fn skip_summary(
     rows: &[Punch],
     bad: &std::collections::BTreeMap<String, &'static str>,
+    ignore: &[String],
 ) -> Vec<crate::realtime::Failure> {
     let mut out: Vec<crate::realtime::Failure> = bad
         .iter()
+        .filter(|(id, code)| **code != crate::db::INVALID_OWNER || !ignore.contains(id))
         .filter_map(|(id, code)| {
             let taps: Vec<_> = rows.iter().filter(|r| &r.id == id).map(|r| r.at).collect();
             Some(crate::realtime::Failure {
@@ -514,12 +517,13 @@ impl Sync<'_> {
                     // month, and check only IDs that have punches (not all of HRD_KARYAWAN).
                     let bad = db::invalid_owners(&conn, p, &db::affected(rows))?;
                     if !bad.is_empty() {
-                        skipped_ids = skip_summary(rows, &bad);
-                        let before = rows.len();
+                        skipped_ids = skip_summary(rows, &bad, &crate::realtime::ignore_ids(cfg));
                         rows.retain(|r| !bad.contains_key(&r.id));
-                        let n = before - rows.len();
-                        self.log("lewati_id_tidak_valid", 0, n as u64)?;
-                        skipped = format!(" · {n} tap dari {} ID dilewati", bad.len());
+                        let n: i64 = skipped_ids.iter().map(|f| f.events).sum();
+                        if n > 0 {
+                            self.log("lewati_id_tidak_valid", 0, n as u64)?;
+                            skipped = format!(" · {n} tap dari {} ID dilewati", skipped_ids.len());
+                        }
                     }
                 }
                 if p.mode.office() {
@@ -660,7 +664,8 @@ mod tests {
             ("7".to_owned(), crate::db::DUPLICATE_OWNER),
             ("8".to_owned(), crate::db::INVALID_OWNER),
         ]);
-        let list = skip_summary(&rows, &bad);
+        // 7 is listed but DUPLICATE_OWNER is never ignored; 1 is not bad at all.
+        let list = skip_summary(&rows, &bad, &["7".into(), "1".into()]);
         let got: Vec<_> = list
             .iter()
             .map(|f| {
@@ -678,6 +683,11 @@ mod tests {
                 ("8", "INVALID_OWNER", 1, "2024-02-05 07:30:00".to_owned()),
                 ("7", "DUPLICATE_OWNER", 2, "2024-02-03 17:00:00".to_owned()),
             ]
+        );
+        let list = skip_summary(&rows, &bad, &["8".into()]);
+        assert_eq!(
+            list.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
+            ["7"]
         );
         Ok(())
     }
